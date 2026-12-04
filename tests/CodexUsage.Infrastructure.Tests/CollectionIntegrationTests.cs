@@ -126,7 +126,7 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
             FullInventoryInterval = TimeSpan.FromHours(1),
         });
@@ -140,6 +140,90 @@ public sealed class CollectionIntegrationTests
         var updated = await WaitForSessionIndexTitleAsync(collector, "Updated official title");
 
         Assert.Equal(conversationId, updated.ConversationId);
+    }
+
+    [Fact]
+    public async Task SessionIndexRetryPublishesRecoveryWhenTitlesAreUnchanged()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var rolloutPath = Path.Combine(codexHome, "sessions", "rollout-session-index-recovery.jsonl");
+        WriteRollout(rolloutPath, Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        WriteSessionIndex(codexHome, conversationId, "Original title", "2026-08-08T10:00:00Z");
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
+            RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
+            RetryBaseDelay = TimeSpan.FromMilliseconds(150),
+            FullInventoryInterval = TimeSpan.FromHours(1),
+        });
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource<CollectorStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (status.Message == "Watcher could not read the session index") failed.TrySetResult();
+            if (failed.Task.IsCompleted && status.Message == "Watcher changes are current") recovered.TrySetResult(status);
+        };
+
+        using (File.Open(Path.Combine(codexHome, "session_index.jsonl"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            collector.EnqueueSessionIndexObservationForTest();
+            await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var recovery = await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(CollectorPhase.Watching, recovery.Phase);
+        Assert.Equal(initial.UsageRevision, recovery.UsageRevision);
+        Assert.Equal("Original title", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+    }
+
+    [Fact]
+    public async Task RolloutNotificationsDoNotAdvanceTheSessionIndexRetry()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var rolloutPath = Path.Combine(codexHome, "sessions", "rollout-session-index-retry.jsonl");
+        WriteRollout(rolloutPath, Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        WriteSessionIndex(codexHome, conversationId, "Original title", "2026-08-08T10:00:00Z");
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
+            RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
+            RetryBaseDelay = TimeSpan.FromMilliseconds(1_500),
+            FullInventoryInterval = TimeSpan.FromHours(1),
+        });
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var sessionIndexFailed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rolloutPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (status.Message == "Watcher could not read the session index") sessionIndexFailed.TrySetResult();
+            if (status.UsageRevision > initial.UsageRevision) rolloutPublished.TrySetResult();
+        };
+
+        using (File.Open(Path.Combine(codexHome, "session_index.jsonl"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            collector.EnqueueSessionIndexObservationForTest();
+            await sessionIndexFailed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        WriteSessionIndex(codexHome, conversationId, "Retried title", "2026-08-08T10:01:00Z");
+        File.AppendAllText(rolloutPath,
+            Token([5, 1, 2, 1, 7], [15, 3, 6, 2, 21], "2026-07-15T01:03:03.004Z") + "\n");
+        collector.EnqueueWatcherObservationForTest(rolloutPath);
+
+        await rolloutPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, (await collector.QueryEventsAsync(AllTimeQuery())).Count);
+        Assert.Equal("Original title", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+        Assert.Equal(conversationId, (await WaitForSessionIndexTitleAsync(collector, "Retried title")).ConversationId);
     }
 
     [Fact]
@@ -1303,7 +1387,7 @@ public sealed class CollectionIntegrationTests
         {
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromMilliseconds(5),
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
             FullInventoryInterval = TimeSpan.FromHours(1),
@@ -1365,7 +1449,7 @@ public sealed class CollectionIntegrationTests
         {
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromMilliseconds(10),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -1413,7 +1497,7 @@ public sealed class CollectionIntegrationTests
         {
             CodexHome = codexHome,
             DatabasePath = databasePath,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromMilliseconds(20),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -1436,7 +1520,7 @@ public sealed class CollectionIntegrationTests
     }
 
     [Fact]
-    public async Task WatcherDebouncesRepeatedNotificationsAndProcessesAppendedUsage()
+    public async Task WatcherBatchesRepeatedNotificationsAndProcessesAppendedUsage()
     {
         using var temporary = new TemporaryDirectory();
         var codexHome = CreateCodexHome(temporary.Path);
@@ -1447,7 +1531,7 @@ public sealed class CollectionIntegrationTests
         {
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
-            WatcherDebounce = TimeSpan.FromMilliseconds(25),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(25),
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
             FullInventoryInterval = TimeSpan.FromHours(1),
         });
@@ -1471,6 +1555,108 @@ public sealed class CollectionIntegrationTests
     }
 
     [Fact]
+    public async Task ContinuousWatcherNotificationsDoNotDeferReadyUsage()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        var readyPath = Path.Combine(codexHome, "sessions", "rollout-ready.jsonl");
+        var busyPath = Path.Combine(codexHome, "sessions", "rollout-busy.jsonl");
+        var first = Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14]);
+        WriteRollout(readyPath, Rollout("rollout-ready", first));
+        WriteRollout(busyPath, Rollout("rollout-busy", first));
+        await using var collector = CreateCollector(codexHome, temporary.Path);
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (status.UsageRevision > initial.UsageRevision) published.TrySetResult();
+        };
+
+        File.AppendAllText(readyPath, Token([5, 1, 2, 1, 7], [15, 3, 6, 2, 21], "2026-07-15T01:03:03.004Z") + "\n");
+        collector.EnqueueWatcherObservationForTest(readyPath);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var notifications = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
+        while (!published.Task.IsCompleted && await notifications.WaitForNextTickAsync(timeout.Token))
+            collector.EnqueueWatcherObservationForTest(busyPath);
+
+        var events = await collector.QueryEventsAsync(AllTimeQuery());
+        Assert.Equal(2, events.Count(value => value.RolloutId == "rollout-ready"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommittedUsagePublishesWhileMoreSourcesRemain(bool useWatcher)
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        var firstPath = Path.Combine(codexHome, "sessions", "rollout-first.jsonl");
+        var secondPath = Path.Combine(codexHome, "sessions", "rollout-second.jsonl");
+        var first = Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14]);
+        WriteRollout(firstPath, Rollout("first", first));
+        WriteRollout(secondPath, Rollout("second", first));
+        var secondSourceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processedSources = 0;
+        var hooks = new CollectorTestHooks(AfterStableAppendSnapshotCapturedAsync: async (_, token) =>
+        {
+            if (Interlocked.Increment(ref processedSources) == 1)
+            {
+                await Task.Delay(350, token);
+                return;
+            }
+            secondSourceStarted.TrySetResult();
+            await releaseSecondSource.Task.WaitAsync(token);
+        });
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchSize = 1,
+            CooperativeItemLimit = 1,
+            RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
+            FullInventoryInterval = TimeSpan.FromHours(1),
+        }, hooks);
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var firstPublished = new TaskCompletionSource<CollectorStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (status.UsageRevision == initial.UsageRevision + 1) firstPublished.TrySetResult(status);
+            if (status.UsageRevision > initial.UsageRevision + 1) secondPublished.TrySetResult();
+        };
+        var appended = Token([5, 1, 2, 1, 7], [15, 3, 6, 2, 21], "2026-07-15T01:03:03.004Z") + "\n";
+        File.AppendAllText(firstPath, appended);
+        File.AppendAllText(secondPath, appended);
+
+        Task<CollectorSyncResult>? inventory = null;
+        if (useWatcher)
+        {
+            collector.EnqueueWatcherObservationForTest(firstPath);
+            collector.EnqueueWatcherObservationForTest(secondPath);
+        }
+        else
+        {
+            inventory = collector.RefreshAsync().AsTask();
+        }
+        try
+        {
+            await secondSourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var progress = await firstPublished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(useWatcher ? CollectorPhase.Watching : CollectorPhase.Syncing, progress.Phase);
+        }
+        finally
+        {
+            releaseSecondSource.TrySetResult();
+        }
+
+        await secondPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (inventory is not null) Assert.True((await inventory).UsageChanged);
+        Assert.Equal(4, (await collector.QueryEventsAsync(AllTimeQuery())).Count);
+    }
+
+    [Fact]
     public async Task WatcherChangesDoNotResetFailureBackoffAndRepeatedDiagnosticsAreThrottled()
     {
         using var temporary = new TemporaryDirectory();
@@ -1485,7 +1671,8 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = databasePath,
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
+            ObservedSourceRetryMinimumDelay = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromMilliseconds(50),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -1547,7 +1734,7 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromSeconds(2),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -1588,7 +1775,7 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromMilliseconds(500),
             RetryAttempts = 1,
             CooperativeItemLimit = 1,
@@ -1631,7 +1818,7 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromSeconds(2),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -1663,7 +1850,7 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromMilliseconds(100),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -1698,7 +1885,7 @@ public sealed class CollectionIntegrationTests
             CodexHome = codexHome,
             DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
             EnableWatchers = false,
-            WatcherDebounce = TimeSpan.FromMilliseconds(5),
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(5),
             RetryBaseDelay = TimeSpan.FromSeconds(10),
             RetryAttempts = 1,
             RecoverySnapshotDelay = TimeSpan.FromMilliseconds(1),
@@ -2480,7 +2667,7 @@ public sealed class CollectionIntegrationTests
             {
                 CodexHome = codexHome,
                 DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
-                WatcherDebounce = TimeSpan.FromMilliseconds(10),
+                WatcherBatchWindow = TimeSpan.FromMilliseconds(10),
                 FullInventoryInterval = TimeSpan.FromHours(1),
                 EnableWatchers = false,
             });

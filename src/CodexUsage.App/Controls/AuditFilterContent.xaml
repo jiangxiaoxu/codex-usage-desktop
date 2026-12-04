@@ -112,7 +112,8 @@
                 MinHeight="40"
                 AutomationProperties.HelpText="{Binding RangeLabel}"
                 AutomationProperties.Name="连续时间范围"
-                Value="{Binding RangeScalePosition, Mode=TwoWay}" />
+                PositionInput="OnTimeSliderPositionInput"
+                Value="{Binding RangeScalePosition, Mode=OneWay}" />
             <Grid
                 Grid.Row="1"
                 Grid.Column="2"

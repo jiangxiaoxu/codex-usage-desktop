@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using CodexUsage.Domain;
 using CodexUsage.Infrastructure;
 using CodexUsage.Infrastructure.Collection;
@@ -22,7 +21,6 @@ public sealed class DashboardApplicationService : IUsageDashboardService
     private ProcessEfficiencyModeResult _efficiencyResult = EfficiencyNotAttempted;
     private ProcessExecutionMode _requestedExecutionMode = ProcessExecutionMode.Efficiency;
     private long _efficiencyRevision;
-    private long? _lastUsageRevision;
     private bool _started;
     private bool _efficiencyAttempted;
     private int _disposed;
@@ -54,9 +52,9 @@ public sealed class DashboardApplicationService : IUsageDashboardService
             {
                 await ApplyRequestedExecutionModeAsync().ConfigureAwait(false);
                 PublishStatus("Starting collector");
-                _collectorStatus = await _collector.StartAsync(cancellationToken).ConfigureAwait(false);
-                _lastUsageRevision = _collectorStatus.UsageRevision;
-                _started = true;
+                var status = await _collector.StartAsync(cancellationToken).ConfigureAwait(false);
+                Interlocked.CompareExchange(ref _collectorStatus, status, null);
+                Volatile.Write(ref _started, true);
             }
 
             return await QueryCoreAsync(request, cancellationToken).ConfigureAwait(false);
@@ -127,40 +125,32 @@ public sealed class DashboardApplicationService : IUsageDashboardService
         DashboardQueryRequest request,
         CancellationToken cancellationToken)
     {
-        var storedEventsTask = QueryStoredEventsAsync(request, cancellationToken).AsTask();
+        var scope = new UsageScopeQuery(
+            RoundUpToEpochMilliseconds(request.StartUtc),
+            RoundUpToEpochMilliseconds(request.EndUtc),
+            request.MainThreadConversationId);
+        var bucketsTask = _collector.QueryUsageBucketsAsync(scope, cancellationToken).AsTask();
         var recentMainThreadsTask = _collector.QueryRecentMainThreadsAsync(20, cancellationToken).AsTask();
-        await Task.WhenAll(storedEventsTask, recentMainThreadsTask).ConfigureAwait(false);
-        var storedEvents = await storedEventsTask.ConfigureAwait(false);
+        await Task.WhenAll(bucketsTask, recentMainThreadsTask).ConfigureAwait(false);
+        var buckets = await bucketsTask.ConfigureAwait(false);
         var recentMainThreads = await recentMainThreadsTask.ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var status = await _collector.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-        _collectorStatus = status;
+        var status = Volatile.Read(ref _collectorStatus)!;
         var result = await Task.Run(
-            () => UsageAccounting.Query(
-                storedEvents.Select(ToDomainEvent),
+            () => UsageAccounting.QueryBuckets(
+                buckets,
                 ToScanDiagnostics(status.Diagnostics),
-                ToFilterSpec(request),
+                request.Models,
+                request.Subjects,
                 cancellationToken),
             cancellationToken).ConfigureAwait(false);
         return new DashboardSnapshot(status, result, recentMainThreads, GetEfficiencyResult());
     }
 
-    private ValueTask<IReadOnlyList<StoredUsageEvent>> QueryStoredEventsAsync(
-        DashboardQueryRequest request,
-        CancellationToken cancellationToken) =>
-        _collector.QueryEventsAsync(
-            new UsageEventQuery(
-                request.StartUtc.ToUnixTimeMilliseconds(),
-                request.EndUtc.ToUnixTimeMilliseconds(),
-                MainThreadConversationId: request.MainThreadConversationId),
-            cancellationToken);
-
-    private static FilterSpec ToFilterSpec(DashboardQueryRequest request) => new(
-        request.StartUtc,
-        request.EndUtc,
-        request.Models,
-        request.Subjects);
+    // Stored timestamps are whole milliseconds. Rounding both boundaries up preserves [start, end).
+    private static long RoundUpToEpochMilliseconds(DateTimeOffset value) =>
+        value.ToUnixTimeMilliseconds() + (value.UtcTicks % TimeSpan.TicksPerMillisecond == 0 ? 0 : 1);
 
     private async Task<ProcessEfficiencyModeResult> ApplyRequestedExecutionModeAsync()
     {
@@ -225,13 +215,12 @@ public sealed class DashboardApplicationService : IUsageDashboardService
 
     private void OnCollectorStatusChanged(object? sender, CollectorStatus status)
     {
-        _collectorStatus = status;
+        var previous = Interlocked.Exchange(ref _collectorStatus, status);
         PublishStatus(status.Message);
-        var usageChanged = _started
-            && status.Phase is CollectorPhase.Watching or CollectorPhase.Partial or CollectorPhase.Retrying or CollectorPhase.Degraded
-            && _lastUsageRevision is { } previous
-            && previous != status.UsageRevision;
-        _lastUsageRevision = status.UsageRevision;
+        var usageChanged = Volatile.Read(ref _started)
+            && status.Phase is not (CollectorPhase.Initializing or CollectorPhase.Stopped)
+            && previous is not null
+            && previous.UsageRevision != status.UsageRevision;
         if (usageChanged) PublishUsageChanged();
     }
 
@@ -254,7 +243,7 @@ public sealed class DashboardApplicationService : IUsageDashboardService
 
     private void PublishStatus(string message)
     {
-        var status = new DashboardApplicationStatus(_collectorStatus, GetEfficiencyResult(), message);
+        var status = new DashboardApplicationStatus(Volatile.Read(ref _collectorStatus), GetEfficiencyResult(), message);
         var handlers = StatusChanged;
         if (handlers is null)
         {
@@ -273,23 +262,6 @@ public sealed class DashboardApplicationService : IUsageDashboardService
             }
         }
     }
-
-    private static UsageEvent ToDomainEvent(StoredUsageEvent value) => new(
-        value.TimestampUtc,
-        value.TokenEventOrdinal,
-        value.ConversationId,
-        value.RolloutId,
-        value.ParentThreadId,
-        value.ThreadType,
-        value.AgentRole,
-        value.AgentPath,
-        value.AgentNickname,
-        value.Model,
-        value.InputTokens,
-        value.CachedInputTokens,
-        value.OutputTokens,
-        value.ReasoningOutputTokens,
-        value.ServiceTier);
 
     private static ScanDiagnostics ToScanDiagnostics(CollectorDiagnostics value) => new(
         checked((int)Math.Min(value.FilesScanned, int.MaxValue)),

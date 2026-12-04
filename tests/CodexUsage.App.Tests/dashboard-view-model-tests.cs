@@ -366,6 +366,162 @@ public sealed class DashboardViewModelTests
     }
 
     [Fact]
+    public async Task SliderReleaseQueriesLatestDragPositionAndAbsorbsEarlierUsageChanges()
+    {
+        var service = new FakeUsageDashboardService(Snapshot("initial", []));
+        service.EnqueueQuerySnapshot(Snapshot("released", []));
+        using var viewModel = CreateViewModel(service, TimeSpan.FromMinutes(1));
+        await viewModel.InitializeAsync();
+        var snapshotApplied = ObserveSnapshotApplication(viewModel, "released");
+        var finalPosition = DashboardTimeRangeScale.HoursToPosition(36);
+
+        viewModel.SetSliderPosition(DashboardTimeRangeScale.HoursToPosition(24), isIntermediate: true);
+        service.RaiseUsageChanged();
+        viewModel.SetSliderPosition(finalPosition, isIntermediate: true);
+        service.RaiseUsageChanged();
+
+        Assert.Empty(service.QueryRequests);
+        Assert.Equal(36, viewModel.RangeHours);
+        Assert.True(viewModel.IsFilterRefreshing);
+
+        viewModel.SetSliderPosition(finalPosition, isIntermediate: false);
+        var query = await service.FirstQueryStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        await snapshotApplied.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(TimeSpan.FromHours(36), query.EndUtc - query.StartUtc);
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            service.SecondQueryStarted.Task.WaitAsync(TimeSpan.FromMilliseconds(150)));
+    }
+
+    [Fact]
+    public async Task DiscreteSliderInputQueriesImmediately()
+    {
+        var service = new FakeUsageDashboardService(Snapshot("initial", []));
+        service.EnqueueQuerySnapshot(Snapshot("committed", []));
+        using var viewModel = CreateViewModel(service, TimeSpan.FromMinutes(1));
+        await viewModel.InitializeAsync();
+        var snapshotApplied = ObserveSnapshotApplication(viewModel, "committed");
+
+        viewModel.SetSliderPosition(DashboardTimeRangeScale.HoursToPosition(24), isIntermediate: false);
+        var query = await service.FirstQueryStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        await snapshotApplied.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(TimeSpan.FromHours(24), query.EndUtc - query.StartUtc);
+    }
+
+    [Fact]
+    public async Task IdleUsageChangeRefreshesWithoutWaitingForSliderDebounce()
+    {
+        var service = new FakeUsageDashboardService(Snapshot("initial", []));
+        service.EnqueueQuerySnapshot(Snapshot("refreshed", []));
+        using var viewModel = CreateViewModel(service, TimeSpan.FromMinutes(1));
+        await viewModel.InitializeAsync();
+        var snapshotApplied = ObserveSnapshotApplication(viewModel, "refreshed");
+
+        service.RaiseUsageChanged();
+        await snapshotApplied.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Single(service.QueryRequests);
+        Assert.False(viewModel.IsFilterRefreshing);
+    }
+
+    [Fact]
+    public async Task UsageChangesWhileHiddenRefreshOnceWhenDashboardIsShown()
+    {
+        var service = new FakeUsageDashboardService(Snapshot("initial", []));
+        service.EnqueueQuerySnapshot(Snapshot("shown", []));
+        using var viewModel = CreateViewModel(service);
+        await viewModel.InitializeAsync();
+        var snapshotApplied = ObserveSnapshotApplication(viewModel, "shown");
+
+        viewModel.SetDashboardVisible(false);
+        service.RaiseUsageChanged();
+        service.RaiseUsageChanged();
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            service.FirstQueryStarted.Task.WaitAsync(TimeSpan.FromMilliseconds(100)));
+
+        viewModel.SetDashboardVisible(true);
+        await snapshotApplied.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Single(service.QueryRequests);
+    }
+
+    [Fact]
+    public async Task SnapshotAppliesUsageWithoutOverwritingLatestCollectorNotification()
+    {
+        var pendingQuery = new TaskCompletionSource<DashboardSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new FakeUsageDashboardService(Snapshot("initial", []));
+        service.EnqueueQueryTask(pendingQuery.Task);
+        using var viewModel = CreateViewModel(service);
+        await viewModel.InitializeAsync();
+        var snapshotApplied = ObserveSnapshotApplication(viewModel, "watching");
+        var snapshot = Snapshot(
+            "syncing",
+            [],
+            byModel: [new GroupRow(["gpt-6.2-sol"], Summary(CostBreakdown.PricedZero))],
+            phase: CollectorPhase.Syncing);
+        var staleStatus = snapshot.Collector with { UsageRevision = 1, PendingFiles = 2 };
+
+        service.RaiseUsageChanged();
+        await service.FirstQueryStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        service.RaiseStatusChanged(staleStatus with { Phase = CollectorPhase.Watching, Message = "watching", PendingFiles = 0 });
+        Assert.Equal("Watching", viewModel.Diagnostics.Single(row => row.Label == "Collector phase").Value);
+
+        pendingQuery.SetResult(snapshot with { Collector = staleStatus });
+        await snapshotApplied.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal("gpt-6.2-sol", Assert.Single(viewModel.Models).Model);
+        Assert.Equal("运行中", viewModel.WatcherStatusText);
+        Assert.Equal("Watching", viewModel.Diagnostics.Single(row => row.Label == "Collector phase").Value);
+        Assert.Equal("0", viewModel.Diagnostics.Single(row => row.Label == "Pending files").Value);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FailedFilterQueryLeavesAbsorbedUsageChangePendingForRefresh(bool superseded, bool queuedApplication)
+    {
+        var failedQuery = new TaskCompletionSource<DashboardSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var earlierQuery = new TaskCompletionSource<DashboardSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new FakeUsageDashboardService(Snapshot("initial", []));
+        var dispatcher = new InlineUiDispatcher();
+        if (superseded) service.EnqueueQueryTask(earlierQuery.Task);
+        service.EnqueueQueryTask(failedQuery.Task);
+        service.EnqueueQuerySnapshot(Snapshot("refreshed", []));
+        using var viewModel = CreateViewModel(service, TimeSpan.FromMinutes(1), dispatcher);
+        await viewModel.InitializeAsync();
+        var snapshotApplied = ObserveSnapshotApplication(viewModel, "refreshed");
+        var position = DashboardTimeRangeScale.HoursToPosition(24);
+
+        viewModel.SetSliderPosition(position, isIntermediate: true);
+        service.RaiseUsageChanged();
+        viewModel.SetSliderPosition(position, isIntermediate: false);
+        await service.FirstQueryStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        if (superseded)
+        {
+            Action? applyEarlierSnapshot = null;
+            if (queuedApplication)
+            {
+                var queued = dispatcher.CaptureNextAction();
+                earlierQuery.SetResult(Snapshot("superseded", []));
+                applyEarlierSnapshot = await queued.WaitAsync(TimeSpan.FromSeconds(1));
+            }
+            viewModel.SetSliderPosition(DashboardTimeRangeScale.HoursToPosition(36), isIntermediate: false);
+            if (applyEarlierSnapshot is null) earlierQuery.SetResult(Snapshot("superseded", []));
+            else applyEarlierSnapshot();
+            await service.SecondQueryStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        failedQuery.SetException(new InvalidOperationException("test failure"));
+
+        var refreshQuery = await (superseded ? service.ThirdQueryStarted.Task : service.SecondQueryStarted.Task)
+            .WaitAsync(TimeSpan.FromSeconds(1));
+        await snapshotApplied.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(TimeSpan.FromHours(superseded ? 36 : 24), refreshQuery.EndUtc - refreshQuery.StartUtc);
+    }
+
+    [Fact]
     public async Task FilterFeedbackStartsBeforeDebounceAndReportsFailureOfLatestRequest()
     {
         var query = new TaskCompletionSource<DashboardSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -380,7 +536,7 @@ public sealed class DashboardViewModelTests
                 filterCompleted.TrySetResult(viewModel.HeaderStatusText);
         };
 
-        viewModel.RangeScalePosition = DashboardTimeRangeScale.HoursToPosition(24);
+        viewModel.SetSliderPosition(DashboardTimeRangeScale.HoursToPosition(24), isIntermediate: true);
 
         Assert.True(viewModel.IsFilterRefreshing);
         Assert.Equal("正在刷新筛选结果", viewModel.HeaderStatusText);
@@ -457,13 +613,14 @@ public sealed class DashboardViewModelTests
 
     private static DashboardViewModel CreateViewModel(
         FakeUsageDashboardService service,
-        TimeSpan filterDebounce = default) => new(
+        TimeSpan rangeDebounce = default,
+        IUiDispatcher? dispatcher = null) => new(
         service,
-        new InlineUiDispatcher(),
+        dispatcher ?? new InlineUiDispatcher(),
         new UnavailableStartupRegistrationService("Startup is unavailable in tests."),
         new UnconfiguredReleaseUpdateService(),
         TimeProvider.System,
-        filterDebounce);
+        rangeDebounce);
 
     private static MainThreadOption MainThread(
         string conversationId,
@@ -507,10 +664,10 @@ public sealed class DashboardViewModelTests
 
     private static DashboardSnapshot Snapshot(
         string message,
-        IReadOnlyList<MainThreadOption> mainThreads,
+        MainThreadOption[] mainThreads,
         CostBreakdown? cost = null,
-        IReadOnlyList<GroupRow>? byModel = null,
-        IReadOnlyList<RoleUsageRow>? byRole = null,
+        GroupRow[]? byModel = null,
+        RoleUsageRow[]? byRole = null,
         CollectorPhase phase = CollectorPhase.Watching,
         long conflicts = 0) => new(
         new CollectorStatus(
@@ -556,10 +713,21 @@ public sealed class DashboardViewModelTests
 
     private sealed class InlineUiDispatcher : IUiDispatcher
     {
+        private TaskCompletionSource<Action>? _capture;
+
+        public Task<Action> CaptureNextAction()
+        {
+            var capture = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _capture, capture);
+            return capture.Task;
+        }
+
         public bool TryEnqueue(Action action)
         {
             ArgumentNullException.ThrowIfNull(action);
-            action();
+            var capture = Interlocked.Exchange(ref _capture, null);
+            if (capture is null) action();
+            else capture.SetResult(action);
             return true;
         }
     }
@@ -578,11 +746,7 @@ public sealed class DashboardViewModelTests
             StartupTask = startupTask ?? throw new ArgumentNullException(nameof(startupTask));
         }
 
-        public event EventHandler<DashboardApplicationStatus>? StatusChanged
-        {
-            add { }
-            remove { }
-        }
+        public event EventHandler<DashboardApplicationStatus>? StatusChanged;
         public event EventHandler? UsageChanged;
 
         public List<DashboardQueryRequest> QueryRequests { get; } = [];
@@ -604,6 +768,10 @@ public sealed class DashboardViewModelTests
             _queryTasks.Enqueue(snapshot ?? throw new ArgumentNullException(nameof(snapshot)));
 
         public void RaiseUsageChanged() => UsageChanged?.Invoke(this, EventArgs.Empty);
+
+        public void RaiseStatusChanged(CollectorStatus status) => StatusChanged?.Invoke(
+            this,
+            new DashboardApplicationStatus(status, new(ProcessExecutionMode.Efficiency, false, false, "Not attempted"), status.Message));
 
         public Task<DashboardSnapshot> StartAsync(
             DashboardQueryRequest request,

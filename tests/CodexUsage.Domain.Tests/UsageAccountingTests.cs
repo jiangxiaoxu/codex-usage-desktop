@@ -527,4 +527,86 @@ public sealed class UsageAccountingTests
         Assert.Equal(2_200_000, othersOnly.Summary.UnpricedTokens);
     }
 
+    [Fact]
+    public void GroupedQueryPreservesPerCallPricingFacetsAndFilteredThreadCounts()
+    {
+        var shortFast = Event with
+        {
+            InputTokens = 272_000,
+            CachedInputTokens = 80_000,
+            ServiceTier = ServiceTier.Fast,
+        };
+        var longFast = shortFast with { InputTokens = 272_001 };
+        var longStandard = longFast with { RolloutId = "main-copy", AgentRole = "main-copy", ServiceTier = ServiceTier.Standard };
+        var unknownTier = Event with
+        {
+            ThreadType = ThreadType.Subagent,
+            RolloutId = "child",
+            AgentRole = "worker",
+            ServiceTier = ServiceTier.Unknown,
+        };
+        var unsupportedTier = unknownTier with { ServiceTier = ServiceTier.Ultrafast };
+        var otherModel = unknownTier with { RolloutId = "other-child", Model = "o3", ServiceTier = ServiceTier.Standard };
+        var otherModelVariant = otherModel with { Model = "codex-auto-review" };
+        var unknownModel = otherModel with { RolloutId = "explorer", AgentRole = "explorer", Model = "unknown" };
+        var outsideScope = Event with { TimestampUtc = Filter.EndUtc, Model = "gpt-5.5" };
+        var events = new[]
+        {
+            shortFast, shortFast, longFast, longStandard, unknownTier, unknownTier, unsupportedTier,
+            otherModel, otherModelVariant, unknownModel, outsideScope,
+        };
+        UsageBucket[] buckets =
+        [
+            new("conversation", ThreadType.Main, "main", "gpt-5.6-sol", ServiceTier.Fast, false, 2, 544_000, 160_000, 200_000, 140_000),
+            new("conversation", ThreadType.Main, "main", "gpt-5.6-sol", ServiceTier.Fast, true, 1, 272_001, 80_000, 100_000, 70_000),
+            new("conversation", ThreadType.Main, "main-copy", "gpt-5.6-sol", ServiceTier.Standard, true, 1, 272_001, 80_000, 100_000, 70_000),
+            new("child", ThreadType.Subagent, "worker", "gpt-5.6-sol", ServiceTier.Unknown, true, 2, 2_000_000, 1_600_000, 200_000, 140_000),
+            new("child", ThreadType.Subagent, "worker", "gpt-5.6-sol", ServiceTier.Ultrafast, true, 1, 1_000_000, 800_000, 100_000, 70_000),
+            new("other-child", ThreadType.Subagent, "worker", "o3", ServiceTier.Standard, true, 1, 1_000_000, 800_000, 100_000, 70_000),
+            new("other-child", ThreadType.Subagent, "worker", "codex-auto-review", ServiceTier.Standard, true, 1, 1_000_000, 800_000, 100_000, 70_000),
+            new("explorer", ThreadType.Subagent, "explorer", "unknown", ServiceTier.Standard, true, 1, 1_000_000, 800_000, 100_000, 70_000),
+        ];
+        var diagnostics = new ScanDiagnostics(4, 3, 2, 1, 0);
+        var selectedModel = Filter with { Models = ["gpt-5.6-sol"] };
+        var selectedRoot = selectedModel with { Subjects = [new(ThreadType.Main, "root")] };
+
+        foreach (var filter in new[] { Filter, selectedModel, selectedRoot, selectedRoot with { Subjects = [] } })
+        {
+            var raw = UsageAccounting.Query(events, diagnostics, filter);
+            var grouped = UsageAccounting.QueryBuckets(buckets, diagnostics, filter.Models, filter.Subjects);
+
+            Assert.Equal(raw.Summary, grouped.Summary);
+            Assert.Equal(raw.ByModel.Select(row => (row.Key[0], row.Summary)), grouped.ByModel.Select(row => (row.Key[0], row.Summary)));
+            Assert.Equal(raw.ByRole.AsEnumerable(), grouped.ByRole.AsEnumerable());
+            Assert.Equal(raw.Facets.Models.AsEnumerable(), grouped.Facets.Models.AsEnumerable());
+            Assert.Equal(raw.Facets.Subjects.AsEnumerable(), grouped.Facets.Subjects.AsEnumerable());
+            Assert.Equal(diagnostics, grouped.Diagnostics);
+        }
+
+        var selected = UsageAccounting.QueryBuckets(buckets, diagnostics, selectedModel.Models, selectedModel.Subjects);
+        var root = Assert.Single(selected.ByRole, row => row.ThreadType == ThreadType.Main);
+        Assert.Equal(1, root.ThreadCount);
+        Assert.Equal(4, root.Summary.Calls);
+        Assert.Equal(42.750035m, root.Summary.Cost.Total);
+        var worker = Assert.Single(selected.ByRole, row => row.AgentRole == "worker");
+        Assert.Equal(1, worker.ThreadCount);
+        Assert.Equal(4, selected.Summary.FastCalls);
+        Assert.Equal(2, selected.Summary.UnknownServiceTierCalls);
+        Assert.Equal(1_100_000, selected.Summary.UnpricedTokens);
+        Assert.Contains(selected.Facets.Models, facet => facet.Model == "Others" && facet.CanonicalTotalTokens == 2_200_000);
+        Assert.Contains(selected.Facets.Models, facet => facet.Model == "Unknown attribution");
+        Assert.Contains(selected.Facets.Subjects, facet => facet.Subject.AgentRole == "explorer");
+    }
+
+    [Fact]
+    public void GroupedQueryChecksCallCountsAndTokenTotalsForOverflow()
+    {
+        var bucket = new UsageBucket("thread", ThreadType.Main, "root", "unknown", ServiceTier.Unknown, true,
+            int.MaxValue, 0, 0, 0, 0);
+
+        Assert.Throws<OverflowException>(() => UsageAccounting.QueryBuckets(
+            [bucket, bucket with { Calls = 1 }], ScanDiagnostics.Empty, null, null));
+        Assert.Throws<OverflowException>(() => UsageAccounting.QueryBuckets(
+            [bucket with { Calls = 1, InputTokens = long.MaxValue, OutputTokens = 1 }], ScanDiagnostics.Empty, null, null));
+    }
 }

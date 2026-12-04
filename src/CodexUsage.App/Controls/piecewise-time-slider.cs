@@ -74,9 +74,13 @@ public sealed class PiecewiseTimeSlider : UserControl
 
         SizeChanged += (_, _) => UpdateVisualPosition();
         _inputSurface.Tapped += OnTrackTapped;
+        _thumb.Tapped += (_, args) => args.Handled = true;
         _thumb.DragStarted += OnDragStarted;
         _thumb.DragDelta += OnDragDelta;
+        _thumb.DragCompleted += OnDragCompleted;
     }
+
+    public event EventHandler<PiecewiseTimeSliderInputEventArgs>? PositionInput;
 
     public double Value
     {
@@ -97,11 +101,14 @@ public sealed class PiecewiseTimeSlider : UserControl
         }
 
         var hours = DashboardTimeRangeScale.PositionToHours(Value);
-        Value = DashboardTimeRangeScale.HoursToPosition(DashboardTimeRangeScale.AdjustHours(hours, adjustment));
+        RequestPosition(DashboardTimeRangeScale.HoursToPosition(DashboardTimeRangeScale.AdjustHours(hours, adjustment)));
         args.Handled = true;
     }
 
     protected override AutomationPeer OnCreateAutomationPeer() => new PiecewiseTimeSliderAutomationPeer(this);
+
+    internal void RequestPosition(double position, bool isIntermediate = false) =>
+        PositionInput?.Invoke(this, new PiecewiseTimeSliderInputEventArgs(position, isIntermediate));
 
     private static void OnValueChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs args)
     {
@@ -142,7 +149,7 @@ public sealed class PiecewiseTimeSlider : UserControl
     private void OnTrackTapped(object sender, TappedRoutedEventArgs args)
     {
         Focus(FocusState.Pointer);
-        Value = XToPosition(args.GetPosition(_inputSurface).X);
+        RequestPosition(XToPosition(args.GetPosition(_inputSurface).X - (_thumb.ActualWidth / 2)));
         args.Handled = true;
     }
 
@@ -155,7 +162,12 @@ public sealed class PiecewiseTimeSlider : UserControl
     private void OnDragDelta(object sender, DragDeltaEventArgs args)
     {
         _dragPhysicalX = Math.Clamp(_dragPhysicalX + args.HorizontalChange, 0, TrackWidth);
-        Value = XToPosition(_dragPhysicalX + (_thumb.ActualWidth / 2));
+        RequestPosition(XToPosition(_dragPhysicalX), isIntermediate: true);
+    }
+
+    private void OnDragCompleted(object sender, DragCompletedEventArgs args)
+    {
+        if (!args.Canceled) RequestPosition(XToPosition(_dragPhysicalX));
     }
 
     private void UpdateVisualPosition()
@@ -175,13 +187,10 @@ public sealed class PiecewiseTimeSlider : UserControl
         TrackWidth,
         FlowDirection == Microsoft.UI.Xaml.FlowDirection.RightToLeft);
 
-    private double XToPosition(double pointerX)
-    {
-        return DashboardTimeRangeGeometry.PhysicalXToPosition(
-            pointerX - (_thumb.ActualWidth / 2),
-            TrackWidth,
-            FlowDirection == Microsoft.UI.Xaml.FlowDirection.RightToLeft);
-    }
+    private double XToPosition(double physicalX) => DashboardTimeRangeGeometry.PhysicalXToPosition(
+        physicalX,
+        TrackWidth,
+        FlowDirection == Microsoft.UI.Xaml.FlowDirection.RightToLeft);
 
     private double TrackWidth => Math.Max(_inputSurface.ActualWidth - _thumb.ActualWidth, 1);
 
@@ -217,6 +226,12 @@ public sealed class PiecewiseTimeSlider : UserControl
         (Brush)Microsoft.UI.Xaml.Application.Current.Resources[key];
 }
 
+public sealed class PiecewiseTimeSliderInputEventArgs(double position, bool isIntermediate) : EventArgs
+{
+    public double Position { get; } = position;
+    public bool IsIntermediate { get; } = isIntermediate;
+}
+
 internal sealed class PiecewiseTimeSliderAutomationPeer(PiecewiseTimeSlider owner)
     : FrameworkElementAutomationPeer(owner), IRangeValueProvider
 {
@@ -234,7 +249,7 @@ internal sealed class PiecewiseTimeSliderAutomationPeer(PiecewiseTimeSlider owne
         if (!SliderOwner.IsEnabled) throw new ElementNotEnabledException();
         if (!double.IsFinite(value) || value < Minimum || value > Maximum)
             throw new ArgumentOutOfRangeException(nameof(value));
-        SliderOwner.Value = DashboardTimeRangeScale.HoursToPosition(value);
+        SliderOwner.RequestPosition(DashboardTimeRangeScale.HoursToPosition(value));
     }
 
     internal void RaiseValueChanged(double oldValue, double newValue)

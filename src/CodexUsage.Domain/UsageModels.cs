@@ -37,6 +37,21 @@ public sealed record UsageEvent(
     long ReasoningOutputTokens,
     ServiceTier ServiceTier);
 
+// A bucket shares the raw model, tier, and per-call long-context threshold outcome.
+// ThreadId is the conversation ID for main sessions and the rollout ID for other threads.
+public readonly record struct UsageBucket(
+    string ThreadId,
+    ThreadType ThreadType,
+    string AgentRole,
+    string Model,
+    ServiceTier ServiceTier,
+    bool IsLongContext,
+    int Calls,
+    long InputTokens,
+    long CachedInputTokens,
+    long OutputTokens,
+    long ReasoningOutputTokens);
+
 public sealed record ScanDiagnostics(
     int FilesScanned,
     int MalformedLines,

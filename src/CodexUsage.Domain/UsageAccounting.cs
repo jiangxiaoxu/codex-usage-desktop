@@ -63,32 +63,31 @@ public static class UsageAccounting
     public static string NormalizedAgentRole(ThreadType threadType, string observedRole) =>
         threadType == ThreadType.Main ? "root" : observedRole;
 
-    public static CostBreakdown CostFor(UsageEvent usageEvent) => CostFor(usageEvent, ModelCategory(usageEvent.Model));
+    public static CostBreakdown CostFor(UsageEvent usageEvent) => CostFor(SingleEventBucket(usageEvent), ModelCategory(usageEvent.Model));
 
-    private static CostBreakdown CostFor(UsageEvent usageEvent, string category)
+    private static CostBreakdown CostFor(in UsageBucket bucket, string category)
     {
-        if (category is OtherModelCategory or UnknownAttributionCategory || !Rates.TryGetValue(usageEvent.Model, out var rate))
+        if (category is OtherModelCategory or UnknownAttributionCategory || !Rates.TryGetValue(bucket.Model, out var rate))
             return CostBreakdown.UnpricedZero;
 
-        var isGpt62 = usageEvent.Model is "gpt-6.2-astra" or "gpt-6.2-sol";
-        decimal? speedMultiplier = usageEvent.ServiceTier switch
+        var isGpt62 = bucket.Model is "gpt-6.2-astra" or "gpt-6.2-sol";
+        decimal? speedMultiplier = bucket.ServiceTier switch
         {
             ServiceTier.Fast => isGpt62 ? 2m : FastModeCostMultiplier,
             ServiceTier.Ultrafast when isGpt62 => 6m,
-            ServiceTier.Ultrafast when usageEvent.Model is "gpt-6-astra" or "gpt-6.1-sol" => UltrafastModeCostMultiplier,
+            ServiceTier.Ultrafast when bucket.Model is "gpt-6-astra" or "gpt-6.1-sol" => UltrafastModeCostMultiplier,
             ServiceTier.Ultrafast => null,
             _ => 1m,
         };
         if (speedMultiplier is not { } fastMultiplier)
             return CostBreakdown.UnpricedZero;
 
-        var baselineUncached = (usageEvent.InputTokens - usageEvent.CachedInputTokens) * rate.Input / Million;
-        var baselineCached = usageEvent.CachedInputTokens * rate.CachedInput / Million;
-        var baselineReasoning = usageEvent.ReasoningOutputTokens * rate.Output / Million;
-        var baselineOther = (usageEvent.OutputTokens - usageEvent.ReasoningOutputTokens) * rate.Output / Million;
+        var baselineUncached = (bucket.InputTokens - bucket.CachedInputTokens) * rate.Input / Million;
+        var baselineCached = bucket.CachedInputTokens * rate.CachedInput / Million;
+        var baselineReasoning = bucket.ReasoningOutputTokens * rate.Output / Million;
+        var baselineOther = (bucket.OutputTokens - bucket.ReasoningOutputTokens) * rate.Output / Million;
         var baselineTotal = baselineUncached + baselineCached + baselineReasoning + baselineOther;
-        var isLongContext = usageEvent.InputTokens > LongContextInputTokenThreshold
-            && LongContextEligibleModels.Contains(usageEvent.Model);
+        var isLongContext = bucket.IsLongContext && LongContextEligibleModels.Contains(bucket.Model);
         var inputMultiplier = isLongContext ? 2m : 1m;
         var outputMultiplier = isLongContext ? 1.5m : 1m;
         var longAdjustedTotal = (baselineUncached + baselineCached) * inputMultiplier
@@ -106,7 +105,10 @@ public static class UsageAccounting
     {
         var summary = new SummaryAccumulator();
         foreach (var usageEvent in events)
-            summary.Add(usageEvent, CostFor(usageEvent), checked(usageEvent.InputTokens + usageEvent.OutputTokens));
+        {
+            var bucket = SingleEventBucket(usageEvent);
+            summary.Add(bucket, CostFor(bucket, ModelCategory(bucket.Model)), checked(bucket.InputTokens + bucket.OutputTokens));
+        }
         return summary.Build();
     }
 
@@ -116,24 +118,43 @@ public static class UsageAccounting
         FilterSpec filter,
         CancellationToken cancellationToken = default)
     {
+        return QueryBuckets(DateScopedBuckets(), diagnostics, filter.Models, filter.Subjects, cancellationToken);
+
+        IEnumerable<UsageBucket> DateScopedBuckets()
+        {
+            foreach (var usageEvent in events)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (usageEvent.TimestampUtc >= filter.StartUtc && usageEvent.TimestampUtc < filter.EndUtc)
+                    yield return SingleEventBucket(usageEvent);
+            }
+        }
+    }
+
+    public static QueryResult QueryBuckets(
+        IEnumerable<UsageBucket> buckets,
+        ScanDiagnostics diagnostics,
+        ImmutableArray<string>? models,
+        ImmutableArray<SubjectFilter>? subjects,
+        CancellationToken cancellationToken = default)
+    {
         cancellationToken.ThrowIfCancellationRequested();
-        var modelFilter = filter.Models?.ToHashSet(StringComparer.Ordinal);
-        var subjectFilter = filter.Subjects?.Select(subject => (subject.ThreadType, subject.AgentRole)).ToHashSet();
+        var modelFilter = models?.ToHashSet(StringComparer.Ordinal);
+        var subjectFilter = subjects?.Select(subject => (subject.ThreadType, subject.AgentRole)).ToHashSet();
         var summary = new SummaryAccumulator();
         var modelSummaries = new OrderedDictionary<string, SummaryAccumulator>(StringComparer.Ordinal);
         var roleSummaries = new OrderedDictionary<(ThreadType ThreadType, string AgentRole), (SummaryAccumulator Summary, HashSet<string> Threads)>();
         var modelFacets = new Dictionary<string, FacetAccumulator>(StringComparer.Ordinal);
         var subjectFacets = new Dictionary<(ThreadType ThreadType, string AgentRole), FacetAccumulator>();
 
-        foreach (var usageEvent in events)
+        foreach (var bucket in buckets)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (usageEvent.TimestampUtc < filter.StartUtc || usageEvent.TimestampUtc >= filter.EndUtc) continue;
 
-            var model = ModelCategory(usageEvent.Model);
-            var subject = (usageEvent.ThreadType, AgentRole: NormalizedAgentRole(usageEvent.ThreadType, usageEvent.AgentRole));
-            var cost = CostFor(usageEvent, model);
-            var canonical = checked(usageEvent.InputTokens + usageEvent.OutputTokens);
+            var model = ModelCategory(bucket.Model);
+            var subject = (bucket.ThreadType, AgentRole: NormalizedAgentRole(bucket.ThreadType, bucket.AgentRole));
+            var cost = CostFor(bucket, model);
+            var canonical = checked(bucket.InputTokens + bucket.OutputTokens);
 
             // Facet totals describe the date scope before model and subject filtering.
             if (!modelFacets.TryGetValue(model, out var modelFacet))
@@ -150,10 +171,10 @@ public static class UsageAccounting
                 modelSummaries[model] = modelSummary = new();
             if (!roleSummaries.TryGetValue(subject, out var role))
                 roleSummaries[subject] = role = (new(), new(StringComparer.Ordinal));
-            summary.Add(usageEvent, cost, canonical);
-            modelSummary.Add(usageEvent, cost, canonical);
-            role.Summary.Add(usageEvent, cost, canonical);
-            role.Threads.Add(usageEvent.ThreadType == ThreadType.Main ? usageEvent.ConversationId : usageEvent.RolloutId);
+            summary.Add(bucket, cost, canonical);
+            modelSummary.Add(bucket, cost, canonical);
+            role.Summary.Add(bucket, cost, canonical);
+            role.Threads.Add(bucket.ThreadId);
         }
 
         var result = new QueryResult(
@@ -174,6 +195,12 @@ public static class UsageAccounting
         cancellationToken.ThrowIfCancellationRequested();
         return result;
     }
+
+    private static UsageBucket SingleEventBucket(UsageEvent usageEvent) => new(
+        usageEvent.ThreadType == ThreadType.Main ? usageEvent.ConversationId : usageEvent.RolloutId,
+        usageEvent.ThreadType, usageEvent.AgentRole, usageEvent.Model, usageEvent.ServiceTier,
+        usageEvent.InputTokens > LongContextInputTokenThreshold, 1, usageEvent.InputTokens, usageEvent.CachedInputTokens,
+        usageEvent.OutputTokens, usageEvent.ReasoningOutputTokens);
 
     public static string ThreadTypeText(ThreadType threadType) => threadType switch
     {
@@ -203,24 +230,24 @@ public static class UsageAccounting
         private long _input, _cached, _output, _reasoning, _unpriced, _fastTokens, _unknownServiceTierTokens;
         private decimal _uncachedCost, _cachedCost, _reasoningCost, _otherCost, _totalCost, _baselineCost, _longContextPremium, _fastModePremium;
 
-        public void Add(UsageEvent usageEvent, CostBreakdown cost, long canonical)
+        public void Add(in UsageBucket bucket, CostBreakdown cost, long canonical)
         {
             checked
             {
-                _calls++;
-                _input += usageEvent.InputTokens;
-                _cached += usageEvent.CachedInputTokens;
-                _output += usageEvent.OutputTokens;
-                _reasoning += usageEvent.ReasoningOutputTokens;
+                _calls += bucket.Calls;
+                _input += bucket.InputTokens;
+                _cached += bucket.CachedInputTokens;
+                _output += bucket.OutputTokens;
+                _reasoning += bucket.ReasoningOutputTokens;
                 if (!cost.Priced) _unpriced += canonical;
-                if (usageEvent.ServiceTier is ServiceTier.Fast or ServiceTier.Ultrafast)
+                if (bucket.ServiceTier is ServiceTier.Fast or ServiceTier.Ultrafast)
                 {
-                    _fastCalls++;
+                    _fastCalls += bucket.Calls;
                     _fastTokens += canonical;
                 }
-                else if (usageEvent.ServiceTier == ServiceTier.Unknown)
+                else if (bucket.ServiceTier == ServiceTier.Unknown)
                 {
-                    _unknownServiceTierCalls++;
+                    _unknownServiceTierCalls += bucket.Calls;
                     _unknownServiceTierTokens += canonical;
                 }
             }

@@ -200,6 +200,8 @@ public sealed record StoredUsageEvent(
     string EventSignature,
     ServiceTier ServiceTier);
 
+public readonly record struct UsageScopeQuery(long StartEpochMs, long EndEpochMs, string? MainThreadConversationId);
+
 public sealed record UsageEventQuery(
     long StartEpochMs,
     long EndEpochMs,

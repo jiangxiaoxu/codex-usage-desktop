@@ -13,6 +13,14 @@ public sealed partial class AuditFilterContent : UserControl
         InitializeComponent();
     }
 
+    private void OnTimeSliderPositionInput(object? sender, PiecewiseTimeSliderInputEventArgs args)
+    {
+        if (DataContext is DashboardViewModel viewModel)
+        {
+            viewModel.SetSliderPosition(args.Position, args.IsIntermediate);
+        }
+    }
+
     private void OnResetFilters(object sender, RoutedEventArgs args)
     {
         if (DataContext is DashboardViewModel viewModel)

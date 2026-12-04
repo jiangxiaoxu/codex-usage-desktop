@@ -46,7 +46,7 @@ override 必须是受保护 Codex tree 以外的绝对可写目录.更新下载�
 ## 后台采集与 CPU 策略
 
 - FileSystemWatcher callback 仅规范化路径并入队.
-- 重复事件经过 debounce 和路径去重,每轮只处理有界 batch.
+- 文件事件从首个通知起合并 250 ms 并按路径去重.长批次在分片让出执行权时限频发布已入库的变更.
 - 兜底 inventory reconciliation 每 5 分钟运行一次,采用分片 enumeration、分片 parsing、cooperative cancellation 和主动 yield.
 - source conflict 恢复只写应用 ledger.稳定候选必须 metadata exact,且 semantic relation 为 `Equal` 或 `Extension`;多个安全候选按确定性规则选择.
 - unsafe、`Shorter`、`Diverged`、attribution 不一致或不稳定候选保留最后有效 ledger,记录内部 degraded/diagnostic 并后台重试.GUI 不显示 source conflict.
@@ -64,12 +64,12 @@ override 必须是受保护 Codex tree 以外的绝对可写目录.更新下载�
 - 时间、model、执行主体和主线程四个顶层筛选各占一行.主线程使用 `AutoSuggestBox`,最多显示最近活动时间倒序的 20 个选项.选项格式为 `项目名 - 短 ID - 标题`,项目名取自 main session `session_meta.cwd` 的目录名,标题取自 `session_index.jsonl` 的权威 `thread_name`.可手动输入完整 UUIDv7 session ID,使用清空按钮取消筛选.合法输入会规范化.非空非法输入显示红色验证状态并保留已应用的筛选.筛选以精确的主线程 `ConversationId` 为根,归集全部后代 event.GPT-6.2 Astra 和 Sol 依次排在模型列表和筛选选项的最前面.`guardian_review` 在执行主体 table 中独立显示,角色为 `guardian`.
 - 概览仅保留一行费用指标,依次显示基准费用,实际费用,长上下文费用倍率和加速费用倍率.概览中的加速费用倍率与明细表的速度费用倍率含义相同.
 - 页面只允许一个纵向滚动容器;每个 table 在宽度不足时拥有独立横向滚动,不得引入嵌套纵向滚动.
-- 查询由 Application layer 执行,结果通过 UI dispatcher 更新.
+- 时间滑块在拖动期间合并查询,松手、点击或按键后立即提交.统计在 SQLite 按相同计费条件分组后交给 Application layer 汇总,结果通过 UI dispatcher 更新.
 - 汇总,模型和执行主体 table 分别显示长上下文和加速两项费用倍率.长上下文倍率为长上下文调整后费用 / Standard 基准费用,加速倍率为估算费用 / 长上下文调整后费用.两项倍率相乘为整体费用倍率.混合模式按费用加权显示.费用构成包含这些加价,token 数显示原始值.
 - 本应用对 GPT-6.1 Sol 和 GPT-6.2 Astra/Sol 免除长上下文加价,基准费用大于零时显示长上下文倍率 x1.00.Fast 费用估算中,GPT-6.2 Sol/Astra 为 2x,GPT-6.1 Sol/Terra 和 GPT-6 Astra/Sol/Luna 等较早计费模型为 2.5x.GPT-6.2 的 Ultrafast 为 6x,GPT-6 Astra 和 GPT-6.1 Sol 的 Ultrafast 为 8x.日志记录所选设置.模式未知时仅计基准费用和适用的长上下文加价.
 - 模型与执行主体 table 是有界聚合结果,使用无内部纵向滚动的 `ItemsControl`;页面根容器负责唯一纵向滚动.
 - unpackaged 应用通过 HKCU Run entry 管理开机自启动;启动后可直接驻留 tray.
-- 关闭 dashboard 可保持后台采集,通过 tray `Exit` 执行 clean shutdown.
+- 关闭 dashboard 可保持后台采集.窗口隐藏到 tray 时合并统计刷新请求,重新显示时刷新.通过 tray `Exit` 执行 clean shutdown.
 - 更新在启动后立即检查一次固定 GitHub Release metadata,随后每 6 小时检查一次;手动检查会明确显示当前版本、可用更新或失败信息.自动检查不会弹窗、下载或安装;下载后用户必须在警示 dialog 中确认,应用再复验 SHA-256 后启动 setup.NSIS 会结束当前应用和 collector process.
 
 ## 交付验证

@@ -8,13 +8,15 @@ public sealed record CollectorOptions
 
     public required string DatabasePath { get; init; }
 
-    public TimeSpan WatcherDebounce { get; init; } = TimeSpan.FromSeconds(2);
+    public TimeSpan WatcherBatchWindow { get; init; } = TimeSpan.FromMilliseconds(250);
 
     public TimeSpan FullInventoryInterval { get; init; } = TimeSpan.FromMinutes(5);
 
     public TimeSpan RecoverySnapshotDelay { get; init; } = TimeSpan.FromMilliseconds(25);
 
     public TimeSpan RetryBaseDelay { get; init; } = TimeSpan.FromMilliseconds(250);
+
+    public TimeSpan ObservedSourceRetryMinimumDelay { get; init; } = TimeSpan.FromSeconds(2);
 
     public int RetryAttempts { get; init; } = 5;
 
@@ -93,6 +95,10 @@ public interface IUsageCollector : IAsyncDisposable
 
     ValueTask<IReadOnlyList<StoredUsageEvent>> QueryEventsAsync(
         UsageEventQuery query,
+        CancellationToken cancellationToken = default);
+
+    ValueTask<IReadOnlyList<UsageBucket>> QueryUsageBucketsAsync(
+        UsageScopeQuery query,
         CancellationToken cancellationToken = default);
 
     ValueTask<IReadOnlyList<MainThreadOption>> QueryRecentMainThreadsAsync(

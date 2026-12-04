@@ -7,8 +7,23 @@ namespace CodexUsage.Infrastructure;
 
 public sealed class UsageStore : IDisposable
 {
-    private const int SchemaVersion = 11;
+    private const int SchemaVersion = 12;
     private const int DefaultBusyTimeoutMs = 5_000;
+    private const string MainThreadRolloutIds = """
+        WITH RECURSIVE thread_rollouts(rollout_id, main_alias) AS (
+            SELECT rollout_id, conversation_id
+            FROM rollouts
+            WHERE conversation_id = $mainThreadConversationId
+              AND thread_type = 'main'
+            UNION
+            SELECT child.rollout_id,
+                   CASE WHEN child.thread_type = 'main' THEN child.conversation_id END
+            FROM thread_rollouts AS parent
+            JOIN rollouts AS child
+              ON child.parent_thread_id IN (parent.rollout_id, parent.main_alias)
+        )
+        SELECT rollout_id FROM thread_rollouts
+        """;
 
     private readonly SqliteConnection _connection;
     private (int MaximumCount, long DataVersion, IReadOnlyList<MainThreadOption> Options)? _recentMainThreads;
@@ -445,6 +460,24 @@ public sealed class UsageStore : IDisposable
             ("$rolloutId", rolloutId));
     }
 
+    internal IReadOnlyList<(string RolloutId, string Path)> ListCanonicalSourcePaths(CancellationToken cancellationToken)
+    {
+        AssertOpen();
+        using var command = CreateCommand(null, """
+            SELECT rollout_id, canonical_source_path
+            FROM rollouts
+            WHERE canonical_source_path IS NOT NULL
+            """);
+        using var reader = command.ExecuteReader();
+        var paths = new List<(string RolloutId, string Path)>();
+        while (reader.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            paths.Add((reader.GetString(0), reader.GetString(1)));
+        }
+        return paths;
+    }
+
     public IReadOnlyList<string> ListCanonicalSourcesWithUnknownModels()
     {
         AssertOpen();
@@ -591,23 +624,7 @@ public sealed class UsageStore : IDisposable
 
         if (filter.MainThreadConversationId is { Length: > 0 } mainThreadConversationId)
         {
-            conditions.Add("""
-                r.rollout_id IN (
-                    WITH RECURSIVE thread_rollouts(rollout_id, main_alias) AS (
-                        SELECT rollout_id, conversation_id
-                        FROM rollouts
-                        WHERE conversation_id = $mainThreadConversationId
-                          AND thread_type = 'main'
-                        UNION
-                        SELECT child.rollout_id,
-                               CASE WHEN child.thread_type = 'main' THEN child.conversation_id END
-                        FROM thread_rollouts AS parent
-                        JOIN rollouts AS child
-                          ON child.parent_thread_id IN (parent.rollout_id, parent.main_alias)
-                    )
-                    SELECT rollout_id FROM thread_rollouts
-                )
-                """);
+            conditions.Add($"e.rollout_id IN ({MainThreadRolloutIds})");
             parameters.Add(("$mainThreadConversationId", mainThreadConversationId));
         }
 
@@ -633,6 +650,55 @@ public sealed class UsageStore : IDisposable
                 reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6),
                 reader.GetInt64(7), reader.GetInt64(1), epoch, reader.GetString(2), ParseServiceTier(reader.GetString(15)));
         });
+    }
+
+    public IReadOnlyList<UsageBucket> QueryUsageBuckets(
+        UsageScopeQuery query,
+        CancellationToken cancellationToken = default)
+    {
+        RequireNonNegative(query.StartEpochMs, nameof(query.StartEpochMs));
+        RequireNonNegative(query.EndEpochMs, nameof(query.EndEpochMs));
+        if (query.EndEpochMs < query.StartEpochMs)
+            throw new ArgumentOutOfRangeException(nameof(query), "EndEpochMs cannot precede StartEpochMs.");
+
+        var mainThreadCondition = string.Empty;
+        if (query.MainThreadConversationId is { } mainThreadId)
+        {
+            if (!ConversationId.IsUuidV7(mainThreadId))
+                throw new ArgumentException("Main thread conversation ID must be UUIDv7.", nameof(query));
+            mainThreadCondition = $"AND e.rollout_id IN ({MainThreadRolloutIds})";
+        }
+
+        AssertOpen();
+        // Keep events on opposite sides of the per-call pricing threshold in separate buckets.
+        using var command = CreateCommand(null, $"""
+            WITH buckets AS (
+                SELECT e.rollout_id, e.model, e.service_tier,
+                       e.input_tokens > $longContextThreshold AS is_long_context,
+                       COUNT(*) AS calls, SUM(e.input_tokens) AS input_tokens,
+                       SUM(e.cached_input_tokens) AS cached_input_tokens,
+                       SUM(e.output_tokens) AS output_tokens,
+                       SUM(e.reasoning_output_tokens) AS reasoning_output_tokens
+                FROM usage_events AS e
+                WHERE e.timestamp_epoch_ms >= $start AND e.timestamp_epoch_ms < $end
+                  {mainThreadCondition}
+                GROUP BY e.rollout_id, e.model, e.service_tier, is_long_context
+            )
+            SELECT CASE WHEN r.thread_type = 'main' THEN r.conversation_id ELSE r.rollout_id END,
+                   r.thread_type, r.agent_role, b.model, b.service_tier, b.is_long_context,
+                   b.calls, b.input_tokens, b.cached_input_tokens, b.output_tokens, b.reasoning_output_tokens
+            FROM buckets AS b
+            JOIN rollouts AS r ON r.rollout_id = b.rollout_id
+            """,
+            ("$start", query.StartEpochMs), ("$end", query.EndEpochMs),
+            ("$longContextThreshold", UsageAccounting.LongContextInputTokenThreshold));
+        if (query.MainThreadConversationId is { } conversationId)
+            command.Parameters.AddWithValue("$mainThreadConversationId", conversationId);
+
+        return ReadQuery<UsageBucket>(command, int.MaxValue, cancellationToken, static reader => new(
+            reader.GetString(0), ParseThreadType(reader.GetString(1)), reader.GetString(2), reader.GetString(3),
+            ParseServiceTier(reader.GetString(4)), reader.GetBoolean(5), checked((int)reader.GetInt64(6)),
+            reader.GetInt64(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10)));
     }
 
     public IReadOnlyList<MainThreadOption> QueryRecentMainThreads(
@@ -723,38 +789,28 @@ public sealed class UsageStore : IDisposable
         }
 
         AssertOpen();
-        return WriteTransaction(transaction =>
-        {
-            var changed = false;
-            if (clearMissingTitles)
-            {
-                changed |= ExecuteNonQuery(transaction, """
-                    UPDATE rollouts
-                    SET thread_title = '', updated_at_epoch_ms = $observedAt
-                    WHERE thread_type = 'main'
-                      AND is_realtime_voice = 0
-                      AND thread_title <> ''
-                    """, ("$observedAt", observedAtEpochMs)) > 0;
-            }
+        if (titles.Count == 0 && !clearMissingTitles) return false;
 
-            foreach (var (conversationId, title) in titles)
-            {
-                changed |= ExecuteNonQuery(transaction, """
-                    UPDATE rollouts
-                    SET thread_title = $threadTitle, updated_at_epoch_ms = $observedAt
-                    WHERE conversation_id = $conversationId
-                      AND thread_type = 'main'
-                      AND is_realtime_voice = 0
-                      AND thread_title <> $threadTitle
-                    """,
-                    ("$conversationId", conversationId),
-                    ("$threadTitle", title),
-                    ("$observedAt", observedAtEpochMs)) > 0;
-            }
-
-            if (changed) _recentMainThreads = null;
-            return changed;
-        });
+        var titlesJson = JsonSerializer.Serialize(titles);
+        var changed = WriteTransaction(transaction => ExecuteNonQuery(transaction, """
+            WITH index_titles AS MATERIALIZED (
+                SELECT key AS conversation_id, value AS title FROM json_each($titles)
+            )
+            UPDATE rollouts AS target
+            SET thread_title = COALESCE(titles.title, ''), updated_at_epoch_ms = $observedAt
+            FROM rollouts AS stored
+            LEFT JOIN index_titles AS titles ON titles.conversation_id = stored.conversation_id
+            WHERE stored.thread_type = 'main'
+              AND stored.is_realtime_voice = 0
+              AND (titles.title IS NOT NULL OR $clearMissingTitles)
+              AND stored.thread_title <> COALESCE(titles.title, '')
+              AND target.rollout_id = stored.rollout_id
+            """,
+            ("$titles", titlesJson),
+            ("$clearMissingTitles", clearMissingTitles),
+            ("$observedAt", observedAtEpochMs)) > 0);
+        if (changed) _recentMainThreads = null;
+        return changed;
     }
 
     public void BeginCollectorRun(CollectorRunStartInput input)
@@ -1156,7 +1212,7 @@ public sealed class UsageStore : IDisposable
 
                 if (currentVersion == 10)
                     ExecuteNonQuery(transaction, "DROP TABLE model_activity_samples");
-                if (currentVersion > 0)
+                if (currentVersion is > 0 and < 11)
                 {
                     ExecuteNonQuery(transaction, """
                     CREATE TABLE usage_events_tier_migration (
@@ -1187,6 +1243,16 @@ public sealed class UsageStore : IDisposable
                     CREATE INDEX usage_events_model_timestamp_idx ON usage_events(model, timestamp_epoch_ms);
                     """);
                 }
+
+                ExecuteNonQuery(transaction, """
+                    CREATE INDEX IF NOT EXISTS rollouts_main_conversation_activity_idx
+                        ON rollouts(conversation_id, last_activity_epoch_ms DESC, rollout_id DESC)
+                        WHERE thread_type = 'main';
+                    CREATE INDEX IF NOT EXISTS rollouts_realtime_voice_idx
+                        ON rollouts(rollout_id) WHERE is_realtime_voice = 1;
+                    CREATE INDEX IF NOT EXISTS source_files_present_status_idx
+                        ON source_files(canonical_status) WHERE is_present = 1;
+                    """);
 
                 ExecuteNonQuery(transaction, $"PRAGMA user_version = {SchemaVersion}");
                 return 0;
@@ -1596,7 +1662,7 @@ public sealed class UsageStore : IDisposable
         SqliteCommand command,
         int maximumCount,
         CancellationToken cancellationToken,
-        Func<SqliteDataReader, T?> readRow) where T : class
+        Func<SqliteDataReader, T?> readRow)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var handle = _connection.Handle;

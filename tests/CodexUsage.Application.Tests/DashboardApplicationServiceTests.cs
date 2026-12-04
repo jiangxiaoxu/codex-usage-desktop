@@ -148,11 +148,24 @@ public sealed class DashboardApplicationServiceTests
         var snapshot = await service.QueryAsync(new DashboardQueryRequest(
             end.AddHours(-1), end, MainThreadConversationId: threadId));
 
-        Assert.Equal(threadId, collector.LastQuery!.MainThreadConversationId);
+        Assert.Equal(threadId, collector.LastQuery?.MainThreadConversationId);
         Assert.Equal(20, collector.LastRecentMainThreadMaximumCount);
         var option = Assert.Single(snapshot.RecentMainThreads);
         Assert.Equal("conversation", option.ConversationId);
         Assert.Equal("测试线程", option.Title);
+    }
+
+    [Fact]
+    public async Task QueryUsesHalfOpenBoundsAtStoredMillisecondPrecision()
+    {
+        var collector = new FakeCollector([]);
+        await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
+        var time = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
+
+        await service.StartAsync(new DashboardQueryRequest(time.AddTicks(1), time.AddMilliseconds(1).AddTicks(1)));
+
+        var epoch = time.ToUnixTimeMilliseconds();
+        Assert.Equal(new UsageScopeQuery(epoch + 1, epoch + 2, null), collector.LastQuery);
     }
 
     [Fact]
@@ -170,8 +183,10 @@ public sealed class DashboardApplicationServiceTests
         Assert.Equal(1, changes);
     }
 
-    [Fact]
-    public async Task ChangedCollectorUsageRevisionDuringRetryingRaisesUsageChanged()
+    [Theory]
+    [InlineData(CollectorPhase.Retrying)]
+    [InlineData(CollectorPhase.Syncing)]
+    public async Task ChangedCollectorUsageRevisionDuringCollectionRaisesUsageChanged(CollectorPhase phase)
     {
         var collector = new FakeCollector([]);
         await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
@@ -180,7 +195,7 @@ public sealed class DashboardApplicationServiceTests
         var changes = 0;
         service.UsageChanged += (_, _) => changes++;
 
-        collector.EmitUsageChange(CollectorPhase.Retrying);
+        collector.EmitUsageChange(phase);
 
         Assert.Equal(1, changes);
     }
@@ -355,7 +370,7 @@ public sealed class DashboardApplicationServiceTests
 
         public int QueryCount { get; private set; }
 
-        public UsageEventQuery? LastQuery { get; private set; }
+        public UsageScopeQuery? LastQuery { get; private set; }
 
         public int? LastRecentMainThreadMaximumCount { get; private set; }
 
@@ -383,33 +398,31 @@ public sealed class DashboardApplicationServiceTests
 
         public ValueTask<IReadOnlyList<StoredUsageEvent>> QueryEventsAsync(
             UsageEventQuery query,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public ValueTask<IReadOnlyList<UsageBucket>> QueryUsageBucketsAsync(
+            UsageScopeQuery query,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             QueryCount++;
             LastQuery = query;
-            IReadOnlyList<StoredUsageEvent> events =
+            IReadOnlyList<UsageBucket> buckets =
             [
                 new(
-                    DateTimeOffset.Parse("2026-07-30T03:30:00Z"),
                     "conversation",
-                    "rollout",
-                    string.Empty,
                     ThreadType.Main,
                     "root",
-                    "/root",
-                    string.Empty,
                     "gpt-5.6-sol",
+                    ServiceTier.Unknown,
+                    false,
+                    1,
                     100,
                     40,
                     10,
-                    5,
-                    0,
-                    DateTimeOffset.Parse("2026-07-30T03:30:00Z").ToUnixTimeMilliseconds(),
-                    "signature",
-                    ServiceTier.Unknown),
+                    5),
             ];
-            return ValueTask.FromResult(events);
+            return ValueTask.FromResult(buckets);
         }
 
         public ValueTask<IReadOnlyList<MainThreadOption>> QueryRecentMainThreadsAsync(

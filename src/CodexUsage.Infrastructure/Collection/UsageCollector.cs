@@ -18,6 +18,7 @@ public sealed class UsageCollector : IUsageCollector
     private const int BoundaryWindowBytes = 64 * 1024;
     private const long ReverseReconciliationMaximumBytes = 64L * 1024 * 1024;
     private const int ParserRevision = 22;
+    private static readonly TimeSpan ProgressPublishInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan RepeatedFailureDiagnosticInterval = TimeSpan.FromMinutes(5);
     private const string ParserRevisionStateKey = "rollout_parser_revision";
     private const string LastInventoryStateKey = "last_successful_inventory_epoch_ms";
@@ -57,14 +58,16 @@ public sealed class UsageCollector : IUsageCollector
     private PeriodicTimer? _heartbeatTimer;
     private Task? _inventoryTimerTask;
     private Task? _heartbeatTimerTask;
-    private CancellationTokenSource? _debounce;
-    private long _debounceGeneration;
+    private CancellationTokenSource? _watcherDrain;
+    private long _watcherDrainGeneration;
     private string? _runId;
     private long _runStartedEpochMs;
     private long? _lastSuccessfulInventoryEpochMs;
     private long? _lastHeartbeatEpochMs;
     private long _changedFilesLastSync;
     private long _usageRevision;
+    private bool _hasUnpublishedUsage;
+    private long _lastUsageRevisionPublishedTimestamp;
     private long _inventoryPathsEnumerated;
     private long _inventoryPathsProcessed;
     private long _lastInventoryProgressPublishedTimestamp;
@@ -89,6 +92,7 @@ public sealed class UsageCollector : IUsageCollector
     private int _sessionIndexWatcherPending;
     private bool _sessionIndexRefreshPending;
     private int _sessionIndexConsecutiveFailures;
+    private long _sessionIndexRetryGeneration;
     private string? _watcherErrorInbox;
     private int _disposeStarted;
     private int _lifetimeDisposed;
@@ -144,6 +148,12 @@ public sealed class UsageCollector : IUsageCollector
         return RequestAsync<IReadOnlyList<StoredUsageEvent>>(
             (completion, token) => new QueryCommand(query, completion, token), cancellationToken);
     }
+
+    public ValueTask<IReadOnlyList<UsageBucket>> QueryUsageBucketsAsync(
+        UsageScopeQuery query,
+        CancellationToken cancellationToken = default) =>
+        RequestAsync<IReadOnlyList<UsageBucket>>(
+            (completion, token) => new QueryUsageBucketsCommand(query, completion, token), cancellationToken);
 
     public ValueTask<IReadOnlyList<MainThreadOption>> QueryRecentMainThreadsAsync(
         int maximumCount,
@@ -261,10 +271,15 @@ public sealed class UsageCollector : IUsageCollector
                         _watcherReconciliationQueued = false;
                         await RunBackgroundInventoryAsync(cancellationToken).ConfigureAwait(false);
                         break;
-                    case DrainWatcherCommand drain when drain.Generation == _debounceGeneration:
-                        _debounce?.Dispose();
-                        _debounce = null;
+                    case DrainWatcherCommand drain when drain.Generation == _watcherDrainGeneration:
+                        _watcherDrain?.Dispose();
+                        _watcherDrain = null;
                         await DrainWatcherPathsAsync(cancellationToken).ConfigureAwait(false);
+                        break;
+                    case SessionIndexRetryCommand retry when retry.Generation == _sessionIndexRetryGeneration
+                        && _sessionIndexConsecutiveFailures > 0:
+                        _sessionIndexRefreshPending = true;
+                        ScheduleWatcherDrain(immediate: true);
                         break;
                     case RetryPathCommand retry:
                         if (_retryStates.TryGetValue(NormalizeKey(retry.FilePath), out var retryState)
@@ -273,7 +288,7 @@ public sealed class UsageCollector : IUsageCollector
                         {
                             retryState.Scheduled = false;
                             retryState.InFlight = AddPendingPath(retry.FilePath);
-                            if (retryState.InFlight) ScheduleDebounce(TimeSpan.Zero);
+                            if (retryState.InFlight) ScheduleWatcherDrain(immediate: true);
                         }
                         break;
                     case HeartbeatCommand:
@@ -290,6 +305,9 @@ public sealed class UsageCollector : IUsageCollector
                         break;
                     case QueryCommand query:
                         CompleteQuery(query);
+                        break;
+                    case QueryUsageBucketsCommand query:
+                        CompleteUsageBucketsQuery(query);
                         break;
                     case QueryRecentMainThreadsCommand query when query.CancellationToken.IsCancellationRequested:
                         query.Completion.TrySetCanceled(query.CancellationToken);
@@ -334,10 +352,9 @@ public sealed class UsageCollector : IUsageCollector
         if (long.TryParse(_store.GetCollectorState(LastInventoryStateKey), out var lastInventory))
             _lastSuccessfulInventoryEpochMs = lastInventory;
         foreach (var source in _store.ListSourceFiles()) RememberSource(ToInput(source));
-        foreach (var rolloutId in _sourcesByPath.Values.Select(value => value.RolloutId).OfType<string>().Distinct(StringComparer.Ordinal))
+        foreach (var (rolloutId, canonical) in _store.ListCanonicalSourcePaths(cancellationToken))
         {
-            var canonical = _store.GetCanonicalSourcePath(rolloutId);
-            if (canonical is not null) _canonicalByRollout[rolloutId] = canonical;
+            if (_sourceKeysByRollout.ContainsKey(rolloutId)) _canonicalByRollout[rolloutId] = canonical;
         }
 
         _runId = Guid.NewGuid().ToString();
@@ -815,7 +832,7 @@ public sealed class UsageCollector : IUsageCollector
         if (Interlocked.Exchange(ref _sessionIndexWatcherPending, 0) != 0)
         {
             _sessionIndexRefreshPending = true;
-            ScheduleDebounce(_options.WatcherDebounce);
+            ScheduleWatcherDrain();
         }
         Interlocked.Exchange(ref _watcherWakeQueued, 0);
         if (!_watcherInbox.IsEmpty || Volatile.Read(ref _watcherErrorInbox) is not null
@@ -991,6 +1008,7 @@ public sealed class UsageCollector : IUsageCollector
             _inventoryActive = false;
             ClearRecoveryInventoryCache();
             _lastInventoryCompletedTimestamp = Stopwatch.GetTimestamp();
+            if (AdvanceUsageRevision()) PublishStatus();
             _testHooks?.AfterInventoryCompleted?.Invoke();
         }
     }
@@ -1029,7 +1047,7 @@ public sealed class UsageCollector : IUsageCollector
         inventorySucceeded &= inventory.Succeeded;
         try
         {
-            usageChanged |= await RefreshSessionIndexAsync(yields, cancellationToken).ConfigureAwait(false);
+            usageChanged |= RecordUsageChange(await RefreshSessionIndexAsync(yields, cancellationToken).ConfigureAwait(false));
             _sessionIndexConsecutiveFailures = 0;
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -1105,7 +1123,7 @@ public sealed class UsageCollector : IUsageCollector
                     new FullParseContext(ParseReason.ParserRevision, rolloutId),
                     yields,
                     cancellationToken).ConfigureAwait(false);
-                usageChanged |= processed.Changed;
+                usageChanged |= RecordUsageChange(processed.Changed);
                 revisionSucceeded &= processed.Succeeded;
                 inventorySucceeded &= processed.Succeeded;
                 await slice.ItemProcessedAsync(cancellationToken).ConfigureAwait(false);
@@ -1145,7 +1163,7 @@ public sealed class UsageCollector : IUsageCollector
                     changedFiles++;
                     var processed = await ProcessFileAsync(
                         filePath, FullParseContext.Inventory, yields, cancellationToken).ConfigureAwait(false);
-                    usageChanged |= processed.Changed;
+                    usageChanged |= RecordUsageChange(processed.Changed);
                     inventorySucceeded &= processed.Succeeded;
                     if (processed.Succeeded) ClearSourceFailure(key);
                 }
@@ -1200,7 +1218,7 @@ public sealed class UsageCollector : IUsageCollector
         _message = !inventorySucceeded
             ? $"Inventory incomplete after processing {changedFiles} changed sources"
             : changedFiles == 0 ? "Inventory is current" : $"Processed {changedFiles} changed sources";
-        AdvanceUsageRevision(usageChanged);
+        AdvanceUsageRevision();
         ServiceInteractiveCommands();
         var status = CreateStatus();
         PublishStatus(status);
@@ -1291,21 +1309,23 @@ public sealed class UsageCollector : IUsageCollector
     private async Task DrainWatcherPathsAsync(CancellationToken cancellationToken)
     {
         var processed = 0;
-        var succeeded = true;
-        var usageChanged = false;
+        var rolloutPathsSucceeded = true;
+        var sessionIndexFailed = false;
+        var sessionIndexRecovered = false;
         if (_sessionIndexRefreshPending)
         {
             _sessionIndexRefreshPending = false;
             try
             {
-                usageChanged |= await RefreshSessionIndexAsync(null, cancellationToken).ConfigureAwait(false);
+                RecordUsageChange(await RefreshSessionIndexAsync(null, cancellationToken).ConfigureAwait(false));
+                sessionIndexRecovered = _sessionIndexConsecutiveFailures > 0;
                 _sessionIndexConsecutiveFailures = 0;
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 AddDiagnostic(_sessionIndexPath, "session-index-read-failed", error.Message, DiagnosticSeverity.Warning);
                 ScheduleSessionIndexRetry();
-                succeeded = false;
+                sessionIndexFailed = true;
             }
         }
         while (_pendingPaths.Count > 0)
@@ -1348,34 +1368,40 @@ public sealed class UsageCollector : IUsageCollector
                 {
                     RecordSourceFailure(path, error);
                     ScheduleRetry(path);
-                    succeeded = false;
+                    rolloutPathsSucceeded = false;
                     continue;
                 }
 
                 var result = await ProcessFileAsync(path, FullParseContext.Inventory, null, cancellationToken).ConfigureAwait(false);
-                usageChanged |= result.Changed;
+                RecordUsageChange(result.Changed);
                 processed++;
                 if (result.Succeeded) ClearSourceFailure(key);
                 else
                 {
                     ScheduleRetry(path);
-                    succeeded = false;
+                    rolloutPathsSucceeded = false;
                 }
             }
             if (_pendingPaths.Count > 0) await YieldToMailboxAsync(cancellationToken).ConfigureAwait(false);
         }
         _changedFilesLastSync = processed;
-        if (_watcherState == WatcherMonitorState.AwaitingInventory && succeeded && _retryStates.Count == 0
+        if (_watcherState == WatcherMonitorState.AwaitingInventory && rolloutPathsSucceeded && !sessionIndexFailed
+            && _retryStates.Count == 0
             && !_commands.Writer.TryWrite(new InitialInventoryCommand()))
             throw new ObjectDisposedException(nameof(UsageCollector));
         _phase = ResolvePostWatcherPhase(RequireStore().CountSourceConflicts());
-        _message = _phase == CollectorPhase.Retrying
-            ? "Watcher is processing the latest change in the background"
-            : !succeeded
-                ? $"Watcher could not process {processed} paths"
-            : processed == 0 ? "Watcher changes are current" : $"Processed {processed} watcher paths";
-        AdvanceUsageRevision(usageChanged);
-        if (processed > 0 || usageChanged || !succeeded) PublishStatus();
+        _message = (_phase, rolloutPathsSucceeded, sessionIndexFailed, processed) switch
+        {
+            (CollectorPhase.Retrying, _, _, _) => "Watcher is processing the latest change in the background",
+            (_, false, true, _) => $"Watcher could not process {processed} paths or read the session index",
+            (_, false, false, _) => $"Watcher could not process {processed} paths",
+            (_, true, true, _) => "Watcher could not read the session index",
+            (_, true, false, 0) => "Watcher changes are current",
+            _ => $"Processed {processed} watcher paths",
+        };
+        var usageChanged = AdvanceUsageRevision();
+        if (processed > 0 || usageChanged || !rolloutPathsSucceeded || sessionIndexFailed || sessionIndexRecovered)
+            PublishStatus();
     }
 
     private CollectorPhase ResolvePostInventoryPhase(
@@ -1417,7 +1443,7 @@ public sealed class UsageCollector : IUsageCollector
             return;
         }
         _pendingPaths[key] = Path.GetFullPath(filePath);
-        ScheduleDebounce(_options.WatcherDebounce);
+        ScheduleWatcherDrain();
     }
 
     private bool AddPendingPath(string filePath)
@@ -1427,13 +1453,18 @@ public sealed class UsageCollector : IUsageCollector
         return true;
     }
 
-    private void ScheduleDebounce(TimeSpan delay)
+    private void ScheduleWatcherDrain(bool immediate = false)
     {
-        _debounce?.Cancel();
-        _debounce?.Dispose();
-        _debounce = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        var generation = ++_debounceGeneration;
-        _ = EnqueueAfterDelayAsync(new DrainWatcherCommand(generation), delay, _debounce.Token);
+        if (_watcherDrain is not null)
+        {
+            if (!immediate) return;
+            _watcherDrain.Cancel();
+            _watcherDrain.Dispose();
+        }
+        _watcherDrain = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        var generation = ++_watcherDrainGeneration;
+        var delay = immediate ? TimeSpan.Zero : _options.WatcherBatchWindow;
+        _ = EnqueueAfterDelayAsync(new DrainWatcherCommand(generation), delay, _watcherDrain.Token);
     }
 
     private void ScheduleRetry(string filePath)
@@ -1458,7 +1489,8 @@ public sealed class UsageCollector : IUsageCollector
     {
         if (state.Scheduled) return;
         var remaining = RemainingRetryDelay(state.NextAllowedRetryTimestamp);
-        var delay = remaining > _options.WatcherDebounce ? remaining : _options.WatcherDebounce;
+        var minimumDelay = _options.ObservedSourceRetryMinimumDelay;
+        var delay = remaining > minimumDelay ? remaining : minimumDelay;
         ScheduleRetryCommand(filePath, state, delay);
     }
 
@@ -1474,13 +1506,16 @@ public sealed class UsageCollector : IUsageCollector
 
     private void ScheduleSessionIndexRetry()
     {
+        var generation = ++_sessionIndexRetryGeneration;
         _sessionIndexConsecutiveFailures = checked(_sessionIndexConsecutiveFailures + 1);
         if (_sessionIndexConsecutiveFailures > _options.RetryAttempts) return;
         var exponent = Math.Min(_sessionIndexConsecutiveFailures - 1, 30);
         var multiplier = 1L << exponent;
         var delayMs = Math.Min(_options.RetryBaseDelay.TotalMilliseconds * multiplier, 4_000);
-        _sessionIndexRefreshPending = true;
-        ScheduleDebounce(TimeSpan.FromMilliseconds(delayMs));
+        _ = EnqueueAfterDelayAsync(
+            new SessionIndexRetryCommand(generation),
+            TimeSpan.FromMilliseconds(delayMs),
+            _lifetime.Token);
     }
 
     private long RetryDeadlineAfter(TimeSpan delay)
@@ -2579,6 +2614,26 @@ public sealed class UsageCollector : IUsageCollector
         }
     }
 
+    private void CompleteUsageBucketsQuery(QueryUsageBucketsCommand query)
+    {
+        try
+        {
+            query.CancellationToken.ThrowIfCancellationRequested();
+            EnsureStarted();
+            _testHooks?.BeforeQuery?.Invoke();
+            query.Completion.TrySetResult(RequireStore().QueryUsageBuckets(query.Query, query.CancellationToken));
+        }
+        catch (OperationCanceledException error) when (query.CancellationToken.IsCancellationRequested
+            && error.CancellationToken == query.CancellationToken)
+        {
+            query.Completion.TrySetCanceled(query.CancellationToken);
+        }
+        catch (Exception error)
+        {
+            query.Completion.TrySetException(error);
+        }
+    }
+
     private void CompleteRecentMainThreadsQuery(QueryRecentMainThreadsCommand query)
     {
         try
@@ -2638,6 +2693,9 @@ public sealed class UsageCollector : IUsageCollector
                 case QueryCommand query:
                     CompleteQuery(query);
                     break;
+                case QueryUsageBucketsCommand query:
+                    CompleteUsageBucketsQuery(query);
+                    break;
                 case QueryRecentMainThreadsCommand query when query.CancellationToken.IsCancellationRequested:
                     query.Completion.TrySetCanceled(query.CancellationToken);
                     break;
@@ -2665,6 +2723,12 @@ public sealed class UsageCollector : IUsageCollector
         cancellationToken.ThrowIfCancellationRequested();
         ServiceInteractiveCommands();
         if (_phase == CollectorPhase.Syncing) PublishInventoryProgress("Reconciling local rollouts");
+        else if (_hasUnpublishedUsage
+            && Stopwatch.GetElapsedTime(_lastUsageRevisionPublishedTimestamp) >= ProgressPublishInterval)
+        {
+            AdvanceUsageRevision();
+            PublishStatus();
+        }
         await Task.Yield();
         cancellationToken.ThrowIfCancellationRequested();
     }
@@ -2673,7 +2737,7 @@ public sealed class UsageCollector : IUsageCollector
     {
         var now = Stopwatch.GetTimestamp();
         if (_lastInventoryProgressPublishedTimestamp != 0
-            && Stopwatch.GetElapsedTime(_lastInventoryProgressPublishedTimestamp, now) < TimeSpan.FromMilliseconds(250)) return;
+            && Stopwatch.GetElapsedTime(_lastInventoryProgressPublishedTimestamp, now) < ProgressPublishInterval) return;
         _lastInventoryProgressPublishedTimestamp = now;
         _message = _inventoryPathsEnumerated > 0
             ? $"{stage}: {_inventoryPathsProcessed}/{_inventoryPathsEnumerated} sources"
@@ -2681,6 +2745,7 @@ public sealed class UsageCollector : IUsageCollector
         if (_lastHeartbeatEpochMs is null
             || DateTimeOffset.UtcNow - FromEpoch(_lastHeartbeatEpochMs.Value) >= TimeSpan.FromSeconds(1))
             Heartbeat();
+        AdvanceUsageRevision();
         PublishStatus();
     }
 
@@ -2688,8 +2753,8 @@ public sealed class UsageCollector : IUsageCollector
     {
         if (_stopping) return;
         _stopping = true;
-        _debounce?.Cancel();
-        _debounce?.Dispose();
+        _watcherDrain?.Cancel();
+        _watcherDrain?.Dispose();
         StopWatchers();
         _inventoryTimer?.Dispose();
         _heartbeatTimer?.Dispose();
@@ -2750,9 +2815,19 @@ public sealed class UsageCollector : IUsageCollector
             _usageRevision);
     }
 
-    private void AdvanceUsageRevision(bool usageChanged)
+    private bool RecordUsageChange(bool usageChanged)
     {
-        if (usageChanged) _usageRevision = checked(_usageRevision + 1);
+        _hasUnpublishedUsage |= usageChanged;
+        return usageChanged;
+    }
+
+    private bool AdvanceUsageRevision()
+    {
+        if (!_hasUnpublishedUsage) return false;
+        _hasUnpublishedUsage = false;
+        _usageRevision = checked(_usageRevision + 1);
+        _lastUsageRevisionPublishedTimestamp = Stopwatch.GetTimestamp();
+        return true;
     }
 
     private void PublishStatus() => PublishStatus(CreateStatus());
@@ -3048,10 +3123,11 @@ public sealed class UsageCollector : IUsageCollector
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(options.CodexHome);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.DatabasePath);
-        if (options.WatcherDebounce < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.WatcherDebounce));
+        if (options.WatcherBatchWindow < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.WatcherBatchWindow));
         if (options.FullInventoryInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.FullInventoryInterval));
         if (options.RecoverySnapshotDelay < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.RecoverySnapshotDelay));
         if (options.RetryBaseDelay <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.RetryBaseDelay));
+        if (options.ObservedSourceRetryMinimumDelay < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.ObservedSourceRetryMinimumDelay));
         if (options.RetryAttempts <= 0) throw new ArgumentOutOfRangeException(nameof(options.RetryAttempts));
         if (options.WatcherBatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(options.WatcherBatchSize));
         if (options.CooperativeItemLimit <= 0) throw new ArgumentOutOfRangeException(nameof(options.CooperativeItemLimit));
@@ -3093,6 +3169,8 @@ public sealed class UsageCollector : IUsageCollector
 
     private sealed record DrainWatcherCommand(long Generation) : CollectorCommand;
 
+    private sealed record SessionIndexRetryCommand(long Generation) : CollectorCommand;
+
     private sealed record RetryPathCommand(string FilePath, int Generation) : CollectorCommand;
 
     private sealed record HeartbeatCommand : CollectorCommand;
@@ -3107,6 +3185,14 @@ public sealed class UsageCollector : IUsageCollector
     private sealed record QueryCommand(
         UsageEventQuery Query,
         TaskCompletionSource<IReadOnlyList<StoredUsageEvent>> Completion,
+        CancellationToken CancellationToken) : CollectorCommand
+    {
+        public override void CancelCompletion() => Completion.TrySetCanceled();
+    }
+
+    private sealed record QueryUsageBucketsCommand(
+        UsageScopeQuery Query,
+        TaskCompletionSource<IReadOnlyList<UsageBucket>> Completion,
         CancellationToken CancellationToken) : CollectorCommand
     {
         public override void CancelCompletion() => Completion.TrySetCanceled();

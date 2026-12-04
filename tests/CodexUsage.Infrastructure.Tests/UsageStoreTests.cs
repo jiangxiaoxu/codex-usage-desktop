@@ -58,6 +58,38 @@ public sealed class UsageStoreTests
     }
 
     [Fact]
+    public void SchemaV11MigrationAddsIndexesWithoutRebuildingUsageEvents()
+    {
+        using var temporary = new TemporaryDirectory();
+        var databasePath = Path.Combine(temporary.Path, "usage.sqlite");
+        using (var store = new UsageStore(databasePath))
+            store.AppendEvents(Metadata, [Event(0, 1_000)], 1_000);
+        using (var connection = Open(databasePath))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = """
+                DROP INDEX rollouts_main_conversation_activity_idx;
+                DROP INDEX rollouts_realtime_voice_idx;
+                DROP INDEX source_files_present_status_idx;
+                CREATE TRIGGER preserve_usage_trigger AFTER UPDATE ON usage_events BEGIN SELECT 1; END;
+                PRAGMA user_version = 11;
+                """;
+            command.ExecuteNonQuery();
+        }
+
+        using var migrated = new UsageStore(databasePath);
+        Assert.Equal(12, migrated.CurrentSchemaVersion);
+        Assert.Single(migrated.QueryUsageBuckets(new(0, 2_000, null)));
+        using var verified = Open(databasePath);
+        Assert.Equal(1, ScalarLong(verified,
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name = 'preserve_usage_trigger'"));
+        Assert.Equal(3, ScalarLong(verified, """
+            SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name IN (
+                'rollouts_main_conversation_activity_idx', 'rollouts_realtime_voice_idx', 'source_files_present_status_idx')
+            """));
+    }
+
+    [Fact]
     public void SchemaV10RollbackRemovesActivityAndPreservesPricedUsageAcrossReopen()
     {
         using var temporary = new TemporaryDirectory();
@@ -99,7 +131,7 @@ public sealed class UsageStoreTests
         }
         using (var rolledBack = new UsageStore(databasePath))
         {
-            Assert.Equal(11, rolledBack.CurrentSchemaVersion);
+            Assert.Equal(12, rolledBack.CurrentSchemaVersion);
             var usage = Assert.Single(rolledBack.QueryEvents(new(0, 2_000)));
             Assert.Equal(baseline, usage);
             var cost = UsageAccounting.CostFor(new UsageEvent(
@@ -116,22 +148,22 @@ public sealed class UsageStoreTests
             Assert.Equal(0, ScalarLong(connection, "SELECT count(*) FROM pragma_foreign_key_check"));
         }
         using var reopened = new UsageStore(databasePath);
-        Assert.Equal(11, reopened.CurrentSchemaVersion);
+        Assert.Equal(12, reopened.CurrentSchemaVersion);
         Assert.Equal(baseline, Assert.Single(reopened.QueryEvents(new(0, 2_000))));
     }
 
     [Fact]
-    public void EmptyDatabaseMigratesToExactSchemaV11AndRequiredPragmas()
+    public void EmptyDatabaseMigratesToExactSchemaV12AndRequiredPragmas()
     {
         using var temporary = new TemporaryDirectory();
         var databasePath = Path.Combine(temporary.Path, "usage.sqlite");
         using (var store = new UsageStore(databasePath))
         {
-            Assert.Equal(11, store.CurrentSchemaVersion);
+            Assert.Equal(12, store.CurrentSchemaVersion);
         }
 
         using var connection = Open(databasePath);
-        Assert.Equal(11L, ScalarLong(connection, "PRAGMA user_version"));
+        Assert.Equal(12L, ScalarLong(connection, "PRAGMA user_version"));
         Assert.Equal(1L, ScalarLong(connection, "PRAGMA foreign_keys"));
         Assert.Equal("wal", ScalarString(connection, "PRAGMA journal_mode"));
         Assert.Equal(
@@ -157,7 +189,10 @@ public sealed class UsageStoreTests
             [
                 "collector_diagnostics_run_idx",
                 "rollout_checkpoints_rollout_idx",
+                "rollouts_main_conversation_activity_idx",
                 "rollouts_parent_thread_idx",
+                "rollouts_realtime_voice_idx",
+                "source_files_present_status_idx",
                 "source_files_rollout_idx",
                 "usage_events_model_timestamp_idx",
                 "usage_events_timestamp_idx",
@@ -201,6 +236,19 @@ public sealed class UsageStoreTests
                     event_signature TEXT NOT NULL,
                     PRIMARY KEY (rollout_id, token_event_ordinal)
                 ) STRICT;
+                CREATE TABLE source_files (
+                    file_path TEXT PRIMARY KEY,
+                    rollout_id TEXT REFERENCES rollouts(rollout_id) ON DELETE SET NULL,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    modified_at_epoch_ms INTEGER NOT NULL CHECK (modified_at_epoch_ms >= 0),
+                    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0 AND byte_offset <= size_bytes),
+                    prefix_hash TEXT NOT NULL,
+                    prefix_status TEXT NOT NULL CHECK (prefix_status IN ('unknown', 'matches', 'diverged')),
+                    canonical_status TEXT NOT NULL CHECK (canonical_status IN ('candidate', 'canonical', 'conflict')),
+                    is_present INTEGER NOT NULL CHECK (is_present IN (0, 1)),
+                    last_scanned_at_epoch_ms INTEGER NOT NULL CHECK (last_scanned_at_epoch_ms >= 0),
+                    last_error TEXT
+                ) STRICT;
                 PRAGMA user_version = 1;
                 """;
             command.ExecuteNonQuery();
@@ -208,7 +256,7 @@ public sealed class UsageStoreTests
 
         using var store = new UsageStore(databasePath);
 
-        Assert.Equal(11, store.CurrentSchemaVersion);
+        Assert.Equal(12, store.CurrentSchemaVersion);
         Assert.False(store.GetRolloutMetadata("rollout-1")!.IsRealtimeVoice);
     }
 
@@ -219,7 +267,7 @@ public sealed class UsageStoreTests
         var databasePath = Path.Combine(temporary.Path, "usage.sqlite");
         using (var store = new UsageStore(databasePath))
         {
-            Assert.Equal(11, store.CurrentSchemaVersion);
+            Assert.Equal(12, store.CurrentSchemaVersion);
         }
         using (var connection = Open(databasePath))
         using (var command = connection.CreateCommand())
@@ -233,7 +281,7 @@ public sealed class UsageStoreTests
 
         using var migrated = new UsageStore(databasePath);
 
-        Assert.Equal(11, migrated.CurrentSchemaVersion);
+        Assert.Equal(12, migrated.CurrentSchemaVersion);
         using var verified = Open(databasePath);
         Assert.Contains("safe_null_padding_records",
             ReadStrings(verified, "SELECT name FROM pragma_table_info('rollout_checkpoints')"));
@@ -260,7 +308,7 @@ public sealed class UsageStoreTests
 
         using var migrated = new UsageStore(databasePath);
 
-        Assert.Equal(11, migrated.CurrentSchemaVersion);
+        Assert.Equal(12, migrated.CurrentSchemaVersion);
         Assert.Equal("Codex", migrated.GetRolloutMetadata("rollout-1")!.ProjectName);
     }
 
@@ -285,7 +333,7 @@ public sealed class UsageStoreTests
 
         using var migrated = new UsageStore(databasePath);
 
-        Assert.Equal(11, migrated.CurrentSchemaVersion);
+        Assert.Equal(12, migrated.CurrentSchemaVersion);
         using var verified = Open(databasePath);
         Assert.Contains("rollouts_parent_thread_idx", ReadStrings(verified, """
             SELECT name FROM sqlite_schema
@@ -335,7 +383,7 @@ public sealed class UsageStoreTests
 
         using var migrated = new UsageStore(databasePath);
 
-        Assert.Equal(11, migrated.CurrentSchemaVersion);
+        Assert.Equal(12, migrated.CurrentSchemaVersion);
         Assert.Single(migrated.QueryEvents(new UsageEventQuery(0, 2_000)));
         migrated.AppendEvents(Metadata with
         {
@@ -396,7 +444,7 @@ public sealed class UsageStoreTests
         }
 
         using var migrated = new UsageStore(databasePath);
-        Assert.Equal(11, migrated.CurrentSchemaVersion);
+        Assert.Equal(12, migrated.CurrentSchemaVersion);
         var usage = Assert.Single(migrated.QueryEvents(new UsageEventQuery(0, 2_000)));
         Assert.Equal(ServiceTier.Unknown, usage.ServiceTier);
         Assert.Equal(100, usage.InputTokens);
@@ -913,6 +961,36 @@ public sealed class UsageStoreTests
             0, 4_000, MainThreadConversationId: "019fe0d7-dd65-7412-8fa0-ea96334569dd")));
         Assert.Throws<ArgumentException>(() => store.QueryEvents(new UsageEventQuery(
             0, 4_000, MainThreadConversationId: "unknown-main-thread")));
+
+        var buckets = store.QueryUsageBuckets(new(1_000, 3_000, mainConversationId));
+        Assert.Equal(3, buckets.Count);
+        var mainBucket = Assert.Single(buckets, bucket => bucket.ThreadType == ThreadType.Main);
+        Assert.Equal(mainConversationId, mainBucket.ThreadId);
+        Assert.Equal(2, mainBucket.Calls);
+        Assert.Equal(201, mainBucket.InputTokens);
+        Assert.Equal(["child-rollout", "nested-child-rollout"], buckets
+            .Where(bucket => bucket.ThreadType == ThreadType.Subagent).Select(bucket => bucket.ThreadId).Order());
+    }
+
+    [Fact]
+    public void UsageBucketsSplitServiceTierAndPerCallLongContextThreshold()
+    {
+        using var store = new UsageStore(":memory:");
+        const long threshold = UsageAccounting.LongContextInputTokenThreshold;
+        store.AppendEvents(Metadata, [
+            Event(0, 1_000) with { InputTokens = threshold, ServiceTier = ServiceTier.Fast },
+            Event(1, 1_000) with { InputTokens = threshold, ServiceTier = ServiceTier.Fast },
+            Event(2, 1_000) with { InputTokens = threshold + 1, ServiceTier = ServiceTier.Fast },
+            Event(3, 1_000) with { InputTokens = threshold, ServiceTier = ServiceTier.Unknown },
+        ], 1_000);
+
+        var buckets = store.QueryUsageBuckets(new(1_000, 1_001, null));
+
+        Assert.Equal(3, buckets.Count);
+        Assert.Equal((2, threshold * 2), buckets.Where(bucket => bucket is { ServiceTier: ServiceTier.Fast, IsLongContext: false })
+            .Select(bucket => (bucket.Calls, bucket.InputTokens)).Single());
+        Assert.Equal(threshold + 1, Assert.Single(buckets, bucket => bucket.IsLongContext).InputTokens);
+        Assert.Equal(1, Assert.Single(buckets, bucket => bucket.ServiceTier == ServiceTier.Unknown).Calls);
     }
 
     [Fact]
@@ -1021,7 +1099,7 @@ public sealed class UsageStoreTests
     }
 
     [Fact]
-    public void SynchronizeMainThreadTitlesOverridesExistingTitlesAndClearsMissingTitles()
+    public void SynchronizeMainThreadTitlesOnlyChangesDifferentTitlesAndClearsMissingTitlesWhenAuthoritative()
     {
         using var temporary = new TemporaryDirectory();
         using var store = new UsageStore(Path.Combine(temporary.Path, "usage.sqlite"));
@@ -1035,18 +1113,27 @@ public sealed class UsageStoreTests
         }, [], 1_000);
         store.AppendEvents(Metadata with
         {
+            ConversationId = firstId,
+            RolloutId = "first-continuation",
+            ThreadTitle = "Another stale title",
+        }, [], 1_000);
+        store.AppendEvents(Metadata with
+        {
             ConversationId = secondId,
             RolloutId = "second-rollout",
             ThreadTitle = "Missing title",
         }, [], 1_000);
+        var titles = new Dictionary<string, string> { [firstId] = "Official title" };
 
-        Assert.True(store.SynchronizeMainThreadTitles(
-            new Dictionary<string, string> { [firstId] = "Official title" },
-            clearMissingTitles: true,
-            2_000));
-
+        Assert.True(store.SynchronizeMainThreadTitles(titles, clearMissingTitles: false, 2_000));
         Assert.Equal("Official title", store.GetRolloutMetadata("first-rollout")!.ThreadTitle);
+        Assert.Equal("Official title", store.GetRolloutMetadata("first-continuation")!.ThreadTitle);
+        Assert.Equal("Missing title", store.GetRolloutMetadata("second-rollout")!.ThreadTitle);
+        Assert.False(store.SynchronizeMainThreadTitles(titles, clearMissingTitles: false, 3_000));
+
+        Assert.True(store.SynchronizeMainThreadTitles(titles, clearMissingTitles: true, 4_000));
         Assert.Empty(store.GetRolloutMetadata("second-rollout")!.ThreadTitle);
+        Assert.False(store.SynchronizeMainThreadTitles(titles, clearMissingTitles: true, 5_000));
     }
 
     [Fact]
@@ -1138,7 +1225,7 @@ public sealed class UsageStoreTests
         var databasePath = Path.Combine(temporary.Path, "usage.sqlite");
         using (var store = new UsageStore(databasePath))
         {
-            Assert.Equal(11, store.CurrentSchemaVersion);
+            Assert.Equal(12, store.CurrentSchemaVersion);
         }
         using (var connection = Open(databasePath))
         using (var transaction = connection.BeginTransaction())

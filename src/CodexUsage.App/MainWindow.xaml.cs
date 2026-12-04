@@ -90,6 +90,7 @@ public sealed partial class MainWindow : Window
             new UiDispatcher(DispatcherQueue),
             startupTask,
             packageUpdate);
+        ViewModel.SetDashboardVisible(false);
         ViewModel.SnapshotApplying += OnSnapshotApplying;
         ViewModel.SnapshotApplied += OnSnapshotApplied;
         StartupDiagnostics.Write("Dashboard view model constructed");
@@ -210,6 +211,7 @@ public sealed partial class MainWindow : Window
 
         _appWindow.Show();
         Activate();
+        ViewModel.SetDashboardVisible(true);
     }
 
     internal async Task<bool> ShutdownAsync(TimeSpan timeout)
@@ -591,6 +593,7 @@ public sealed partial class MainWindow : Window
 
         args.Handled = true;
         _appWindow.Hide();
+        ViewModel.SetDashboardVisible(false);
     }
 
     private async Task DisposeOwnedResourcesAsync()
