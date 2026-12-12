@@ -37,6 +37,7 @@ public sealed partial class MainWindow : Window
     private readonly HttpClient _updateHttpClient;
     private readonly IReleaseUpdateService _releaseUpdateService;
     private readonly bool _enableAutomaticUpdateChecks;
+    private DashboardWindowActivity _windowActivity = DashboardWindowActivity.Hidden;
     private Task? _initializationTask;
     private Exception? _initializationFailure;
     private Task? _resourceDisposalTask;
@@ -70,7 +71,7 @@ public sealed partial class MainWindow : Window
         StartupDiagnostics.Write($"Window handle acquired; hwnd=0x{_windowHandle.ToInt64():X}");
         _dashboardService = new DashboardApplicationService(
             collector,
-            new DeferredProcessEfficiencyMode());
+            new WindowsProcessEfficiencyMode());
         StartupDiagnostics.Write("Dashboard service constructed");
         IStartupRegistrationService startupTask = string.IsNullOrWhiteSpace(Environment.ProcessPath)
             ? new UnavailableStartupRegistrationService("无法确定当前可执行文件路径; 开机自启动不可用")
@@ -90,7 +91,6 @@ public sealed partial class MainWindow : Window
             new UiDispatcher(DispatcherQueue),
             startupTask,
             packageUpdate);
-        ViewModel.SetDashboardVisible(false);
         ViewModel.SnapshotApplying += OnSnapshotApplying;
         ViewModel.SnapshotApplied += OnSnapshotApplied;
         StartupDiagnostics.Write("Dashboard view model constructed");
@@ -145,6 +145,8 @@ public sealed partial class MainWindow : Window
             _windowHandle,
             InitialEffectiveWidth,
             InitialEffectiveHeight));
+        Activated += OnWindowActivated;
+        _appWindow.Changed += OnAppWindowChanged;
         StartupDiagnostics.Write("Creating tray icon");
         _trayIcon = new ShellTrayIcon(
             _windowHandle,
@@ -167,7 +169,7 @@ public sealed partial class MainWindow : Window
             var version = typeof(MainWindow).Assembly.GetName().Version;
             return version is { Major: >= 0, Minor: >= 0, Build: >= 0 }
                 ? $"{version.Major}.{version.Minor}.{version.Build}"
-                : "0.3.41";
+                : "0.3.43";
         }
     }
 
@@ -210,13 +212,54 @@ public sealed partial class MainWindow : Window
         }
 
         _appWindow.Show();
+        UpdateWindowActivity(DashboardWindowActivitySignal.Shown);
         Activate();
-        ViewModel.SetDashboardVisible(true);
+    }
+
+    private void OnWindowActivated(object sender, WindowActivatedEventArgs args) =>
+        UpdateWindowActivity(args.WindowActivationState == WindowActivationState.Deactivated
+            ? DashboardWindowActivitySignal.Deactivated
+            : DashboardWindowActivitySignal.Activated);
+
+    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (args.DidVisibilityChange && !sender.IsVisible)
+        {
+            UpdateWindowActivity(DashboardWindowActivitySignal.Hidden);
+            return;
+        }
+
+        if (args.DidPresenterChange || args.DidSizeChange || args.DidVisibilityChange)
+        {
+            var minimized = sender.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+            UpdateWindowActivity(minimized ? DashboardWindowActivitySignal.Minimized : DashboardWindowActivitySignal.Restored);
+        }
+
+        if (args.DidVisibilityChange) UpdateWindowActivity(DashboardWindowActivitySignal.Shown);
+    }
+
+    private void UpdateWindowActivity(DashboardWindowActivitySignal signal)
+    {
+        var previous = _windowActivity;
+        _windowActivity = previous.Reduce(signal);
+        if (previous == _windowActivity) return;
+
+        if (!_windowActivity.IsShuttingDown && previous.ExecutionMode != _windowActivity.ExecutionMode)
+        {
+            _ = RunUiOperationAsync(
+                () => _dashboardService.SetProcessExecutionModeAsync(_windowActivity.ExecutionMode),
+                "Process scheduling");
+        }
+
+        ViewModel.SetDashboardVisible(_windowActivity.IsVisible && !_windowActivity.IsMinimized);
     }
 
     internal async Task<bool> ShutdownAsync(TimeSpan timeout)
     {
         Interlocked.Exchange(ref _shuttingDown, 1);
+        Activated -= OnWindowActivated;
+        _appWindow.Changed -= OnAppWindowChanged;
+        UpdateWindowActivity(DashboardWindowActivitySignal.ShutdownStarted);
         ApplyViewportRefreshTransition(_viewportRefreshLifecycle.Cancel());
         _lifetime.Cancel();
         _resourceDisposalTask ??= DisposeOwnedResourcesAsync();
@@ -593,7 +636,7 @@ public sealed partial class MainWindow : Window
 
         args.Handled = true;
         _appWindow.Hide();
-        ViewModel.SetDashboardVisible(false);
+        UpdateWindowActivity(DashboardWindowActivitySignal.Hidden);
     }
 
     private async Task DisposeOwnedResourcesAsync()
@@ -620,14 +663,4 @@ public sealed partial class MainWindow : Window
         _updateHttpClient.Dispose();
         _lifetime.Dispose();
     }
-
-    private sealed class DeferredProcessEfficiencyMode : IProcessEfficiencyMode
-    {
-        public ProcessEfficiencyModeResult TryApply(ProcessExecutionMode mode) => new(
-            mode,
-            false,
-            false,
-            "Process scheduling changes are deferred");
-    }
-
 }

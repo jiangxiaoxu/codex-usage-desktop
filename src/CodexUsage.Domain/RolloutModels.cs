@@ -16,6 +16,8 @@ public sealed record RolloutMetadata(
     string ThreadTitle,
     long LastActivityEpochMs)
 {
+    public bool IsMaintenance { get; init; }
+    internal bool CollectsUsage => !IsRealtimeVoice && !IsMaintenance;
     public bool IsPaginatedContinuation { get; init; }
     public string? ThreadId { get; init; }
 }

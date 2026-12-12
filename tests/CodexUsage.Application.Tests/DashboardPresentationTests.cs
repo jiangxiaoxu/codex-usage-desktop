@@ -279,7 +279,7 @@ public sealed class DashboardPresentationTests
     [Fact]
     public void CostCompositionUsesTheFourPricedCategoriesAndPercentageOnlyDetails()
     {
-        var slices = DashboardCostComposition.From(new CostBreakdown(20, 60, 15, 5, 100, 100, 0, FastModePremium: 0, Priced: true));
+        var slices = DashboardCostComposition.From(new CostBreakdown(20, 60, 15, 5, 100, 100, FastModePremium: 0, Priced: true));
 
         Assert.Collection(
             slices,
@@ -349,8 +349,9 @@ public sealed class DashboardPresentationTests
         var collectionChanges = new List<NotifyCollectionChangedAction>();
         SubscribeToAllCollectionChanges(collections, collectionChanges);
 
-        Assert.False(collections.WouldApplyHaveStructuralChanges(CreatePresentationInput("second")));
-        var result = collections.Apply(CreatePresentationInput("second"));
+        var replacement = CreatePresentationInput("second", unpricedTokens: 12);
+        Assert.False(collections.WouldApplyHaveStructuralChanges(replacement));
+        var result = collections.Apply(replacement);
 
         Assert.Empty(collectionChanges);
         Assert.False(result.HasStructuralChanges);
@@ -365,12 +366,12 @@ public sealed class DashboardPresentationTests
         Assert.Equal("metric-second", metric.Value);
         Assert.Equal(42, cost.Percentage);
         Assert.Equal("cost-second", cost.Detail);
+        Assert.Equal("gpt-5.6-sol (12 token 未定价)", model.DisplayLabel);
         Assert.Equal("total-second", model.TotalTokens);
         Assert.Equal("uncached-second", model.UncachedInput);
         Assert.Equal("cached-second", model.CachedInput);
         Assert.Equal("output-second", model.Output);
         Assert.Equal("reasoning-second", model.ReasoningOutput);
-        Assert.Equal("model-rate-second", model.LongContextCostMultiplier);
         Assert.Equal("model-fast-second", model.FastModeCostMultiplier);
         Assert.Equal("model-share-second", model.Share);
         Assert.Equal("subject-count-second", subject.ThreadCount);
@@ -379,7 +380,6 @@ public sealed class DashboardPresentationTests
         Assert.Equal("subject-cached-second", subject.CachedInput);
         Assert.Equal("subject-output-second", subject.Output);
         Assert.Equal("subject-reasoning-second", subject.ReasoningOutput);
-        Assert.Equal("subject-rate-second", subject.LongContextCostMultiplier);
         Assert.Equal("subject-fast-second", subject.FastModeCostMultiplier);
         Assert.Equal("subject-share-second", subject.Share);
         Assert.Equal("diagnostic-value-second", diagnostic.Value);
@@ -750,9 +750,8 @@ public sealed class DashboardPresentationTests
     [Fact]
     public void UnpricedCostMultipliersUseMissingValueLabels()
     {
-        var presentation = DashboardCostMultiplierPresentation.From(0, 205.6m, null, null, priced: false);
+        var presentation = DashboardCostMultiplierPresentation.From(0, 205.6m, null, priced: false);
 
-        Assert.Equal("—", presentation.LongContextCostMultiplier);
         Assert.Equal("—", presentation.FastModeCostMultiplier);
         Assert.Equal("—", presentation.Share);
     }
@@ -760,13 +759,11 @@ public sealed class DashboardPresentationTests
     [Fact]
     public void PricedCostMultipliersAndMissingBaselineUseAccuratePresentation()
     {
-        var priced = DashboardCostMultiplierPresentation.From(194.4m, 205.6m, 1.25m, 2.5m, priced: true);
-        var others = DashboardCostMultiplierPresentation.From(0, 205.6m, null, null, priced: true);
+        var priced = DashboardCostMultiplierPresentation.From(194.4m, 205.6m, 2.5m, priced: true);
+        var others = DashboardCostMultiplierPresentation.From(0, 205.6m, null, priced: true);
 
-        Assert.Equal("×1.25", priced.LongContextCostMultiplier);
         Assert.Equal("×2.50", priced.FastModeCostMultiplier);
         Assert.Equal("94.6%", priced.Share);
-        Assert.Equal("—", others.LongContextCostMultiplier);
         Assert.Equal("—", others.FastModeCostMultiplier);
         Assert.Equal("0.0%", others.Share);
     }
@@ -806,7 +803,6 @@ public sealed class DashboardPresentationTests
             SubjectRow(5m, ThreadType.Subagent, "simple_worker"),
             SubjectRow(5m, ThreadType.Subagent, "zeta"),
             SubjectRow(5m, ThreadType.Subagent, "reviewer"),
-            SubjectRow(5m, ThreadType.GuardianReview, "guardian"),
             SubjectRow(5m, ThreadType.Subagent, "unknown"),
             SubjectRow(5m, ThreadType.Subagent, "scoped_worker"),
             SubjectRow(5m, ThreadType.Main, "root"),
@@ -816,7 +812,7 @@ public sealed class DashboardPresentationTests
         ]);
 
         Assert.Equal(
-            ["root", "guardian", "worker", "reviewer", "scoped_worker", "simple_worker", "unknown", "alpha", "zeta", "omega"],
+            ["root", "worker", "reviewer", "scoped_worker", "simple_worker", "unknown", "alpha", "zeta", "omega"],
             sorted.Select(row => row.AgentRole).ToArray());
     }
 
@@ -932,24 +928,25 @@ public sealed class DashboardPresentationTests
 
     private static DashboardPresentationInput CreatePresentationInput(
         string marker,
-        bool includeAdditionalFacet = false)
+        bool includeAdditionalFacet = false,
+        long unpricedTokens = 0)
     {
         var root = new SubjectFilter(ThreadType.Main, "root");
         var worker = new SubjectFilter(ThreadType.Subagent, "worker");
         var models = new List<ModelUsageRow>
         {
-            new("gpt-5.6-sol", $"total-{marker}", $"uncached-{marker}", $"cached-{marker}", $"output-{marker}", $"reasoning-{marker}", $"model-rate-{marker}", $"model-fast-{marker}", $"model-share-{marker}"),
+            new("gpt-5.6-sol", unpricedTokens, $"total-{marker}", $"uncached-{marker}", $"cached-{marker}", $"output-{marker}", $"reasoning-{marker}", $"model-fast-{marker}", $"model-share-{marker}"),
         };
         var subjects = new List<SubjectUsageRow>
         {
-            new("主线程", "root", $"subject-count-{marker}", $"subject-total-{marker}", $"subject-uncached-{marker}", $"subject-cached-{marker}", $"subject-output-{marker}", $"subject-reasoning-{marker}", $"subject-rate-{marker}", $"subject-fast-{marker}", $"subject-share-{marker}"),
+            new("主线程", "root", $"subject-count-{marker}", $"subject-total-{marker}", $"subject-uncached-{marker}", $"subject-cached-{marker}", $"subject-output-{marker}", $"subject-reasoning-{marker}", $"subject-fast-{marker}", $"subject-share-{marker}"),
         };
         var modelOptions = new List<ModelFilterOption> { new("gpt-5.6-sol") };
         var agentOptions = new List<SubjectFilterOption> { new(root) };
         if (includeAdditionalFacet)
         {
-            models.Add(new("gpt-5.6-terra", "total-terra", "uncached-terra", "cached-terra", "output-terra", "reasoning-terra", "model-rate-terra", "model-fast-terra", "model-share-terra"));
-            subjects.Add(new("子代理", "worker", "subject-count-worker", "subject-total-worker", "subject-uncached-worker", "subject-cached-worker", "subject-output-worker", "subject-reasoning-worker", "subject-rate-worker", "subject-fast-worker", "subject-share-worker"));
+            models.Add(new("gpt-5.6-terra", 0, "total-terra", "uncached-terra", "cached-terra", "output-terra", "reasoning-terra", "model-fast-terra", "model-share-terra"));
+            subjects.Add(new("子代理", "worker", "subject-count-worker", "subject-total-worker", "subject-uncached-worker", "subject-cached-worker", "subject-output-worker", "subject-reasoning-worker", "subject-fast-worker", "subject-share-worker"));
             modelOptions.Add(new("gpt-5.6-terra"));
             agentOptions.Add(new(worker));
         }
@@ -1015,7 +1012,7 @@ public sealed class DashboardPresentationTests
             OtherOutputTokens: 0,
             CanonicalTotalTokens: 0,
             UnpricedTokens: 0,
-            Cost: new CostBreakdown(0, 0, 0, 0, totalCost, totalCost, 0, FastModePremium: 0, Priced: true),
+            Cost: new CostBreakdown(0, 0, 0, 0, totalCost, totalCost, FastModePremium: 0, Priced: true),
             FastCalls: 0,
             FastTokens: 0,
             UnknownServiceTierCalls: 0,

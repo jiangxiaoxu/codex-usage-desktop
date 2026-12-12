@@ -50,42 +50,42 @@ public sealed class CostSlice(string label, double percentage, string detail, st
 
 public sealed class ModelUsageRow(
     string model,
+    long unpricedTokens,
     string totalTokens,
     string uncachedInput,
     string cachedInput,
     string output,
     string reasoningOutput,
-    string longContextCostMultiplier,
     string fastModeCostMultiplier,
     string share) : DashboardPresentationItem
 {
+    private long _unpricedTokens = unpricedTokens;
     private string _totalTokens = totalTokens;
     private string _uncachedInput = uncachedInput;
     private string _cachedInput = cachedInput;
     private string _output = output;
     private string _reasoningOutput = reasoningOutput;
-    private string _longContextCostMultiplier = longContextCostMultiplier;
     private string _fastModeCostMultiplier = fastModeCostMultiplier;
     private string _share = share;
 
     public string Model { get; } = model;
+    public string DisplayLabel => _unpricedTokens == 0 ? Model : $"{Model} ({_unpricedTokens:N0} token 未定价)";
     public string TotalTokens { get => _totalTokens; private set => SetValue(ref _totalTokens, value); }
     public string UncachedInput { get => _uncachedInput; private set => SetValue(ref _uncachedInput, value); }
     public string CachedInput { get => _cachedInput; private set => SetValue(ref _cachedInput, value); }
     public string Output { get => _output; private set => SetValue(ref _output, value); }
     public string ReasoningOutput { get => _reasoningOutput; private set => SetValue(ref _reasoningOutput, value); }
-    public string LongContextCostMultiplier { get => _longContextCostMultiplier; private set => SetValue(ref _longContextCostMultiplier, value); }
     public string FastModeCostMultiplier { get => _fastModeCostMultiplier; private set => SetValue(ref _fastModeCostMultiplier, value); }
     public string Share { get => _share; private set => SetValue(ref _share, value); }
 
     public void UpdateFrom(ModelUsageRow source)
     {
+        SetValue(ref _unpricedTokens, source._unpricedTokens, nameof(DisplayLabel));
         TotalTokens = source.TotalTokens;
         UncachedInput = source.UncachedInput;
         CachedInput = source.CachedInput;
         Output = source.Output;
         ReasoningOutput = source.ReasoningOutput;
-        LongContextCostMultiplier = source.LongContextCostMultiplier;
         FastModeCostMultiplier = source.FastModeCostMultiplier;
         Share = source.Share;
     }
@@ -100,7 +100,6 @@ public sealed class SubjectUsageRow(
     string cachedInput,
     string output,
     string reasoningOutput,
-    string longContextCostMultiplier,
     string fastModeCostMultiplier,
     string share) : DashboardPresentationItem
 {
@@ -110,7 +109,6 @@ public sealed class SubjectUsageRow(
     private string _cachedInput = cachedInput;
     private string _output = output;
     private string _reasoningOutput = reasoningOutput;
-    private string _longContextCostMultiplier = longContextCostMultiplier;
     private string _fastModeCostMultiplier = fastModeCostMultiplier;
     private string _share = share;
 
@@ -122,7 +120,6 @@ public sealed class SubjectUsageRow(
     public string CachedInput { get => _cachedInput; private set => SetValue(ref _cachedInput, value); }
     public string Output { get => _output; private set => SetValue(ref _output, value); }
     public string ReasoningOutput { get => _reasoningOutput; private set => SetValue(ref _reasoningOutput, value); }
-    public string LongContextCostMultiplier { get => _longContextCostMultiplier; private set => SetValue(ref _longContextCostMultiplier, value); }
     public string FastModeCostMultiplier { get => _fastModeCostMultiplier; private set => SetValue(ref _fastModeCostMultiplier, value); }
     public string Share { get => _share; private set => SetValue(ref _share, value); }
 
@@ -134,7 +131,6 @@ public sealed class SubjectUsageRow(
         CachedInput = source.CachedInput;
         Output = source.Output;
         ReasoningOutput = source.ReasoningOutput;
-        LongContextCostMultiplier = source.LongContextCostMultiplier;
         FastModeCostMultiplier = source.FastModeCostMultiplier;
         Share = source.Share;
     }
@@ -247,7 +243,6 @@ public sealed class DashboardPresentationCollections
         {
             new("基准费用", "$0.0"),
             new("实际费用", "$0.0"),
-            new("长上下文费用倍率", "—"),
             new("加速费用倍率", "—"),
         };
         CostSlices = new ObservableCollection<CostSlice>

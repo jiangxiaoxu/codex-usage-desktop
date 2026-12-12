@@ -1,45 +1,30 @@
 using System.Collections.Immutable;
+using System.Text.RegularExpressions;
 
 namespace CodexUsage.Domain;
 
-public static class UsageAccounting
+public static partial class UsageAccounting
 {
-    public const long LongContextInputTokenThreshold = 272_000;
     public const decimal FastModeCostMultiplier = 2.5m;
     public const decimal UltrafastModeCostMultiplier = 8m;
     public const string OtherModelCategory = "Others";
     public const string UnknownAttributionCategory = "Unknown attribution";
     private const decimal Million = 1_000_000m;
-    private static readonly string[] SupportedFamilies =
-        ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6", "gpt-5.5", "gpt-5.4"];
-    private static readonly IReadOnlySet<string> LongContextEligibleModels = new HashSet<string>(StringComparer.Ordinal)
-    {
-        "gpt-6.1-terra",
-        "gpt-6-astra",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "gpt-5.6",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-        "gpt-5.4",
-    };
+
+    // Fixed USD per 1M tokens. Speed multipliers exclude promotions.
     private static readonly IReadOnlyDictionary<string, ModelRate> Rates = new Dictionary<string, ModelRate>(StringComparer.Ordinal)
     {
-        // Standard API prices for GPT-6.2, in USD per 1M tokens.
-        ["gpt-6.2-astra"] = new(8m, 0.4m, 40m),
-        ["gpt-6.2-sol"] = new(2m, 0.1m, 10m),
-        // Standard API prices for GPT-6.1, in USD per 1M tokens.
-        ["gpt-6.1-sol"] = new(2m, 0.1m, 10m),
+        ["gpt-6.3-astra"] = new(8m, 0.4m, 40m, Fast: 2m),
+        ["gpt-6.2-astra"] = new(8m, 0.4m, 40m, Fast: 2m, Ultrafast: 6m),
+        ["gpt-6.2-sol"] = new(2m, 0.1m, 10m, Fast: 2m, Ultrafast: 6m),
+        ["gpt-6.1-sol"] = new(2m, 0.1m, 10m, Ultrafast: UltrafastModeCostMultiplier),
         ["gpt-6.1-terra"] = new(1m, 0.05m, 5m),
-        // Standard API prices for GPT-6, in USD per 1M tokens.
-        ["gpt-6-astra"] = new(10m, 1m, 50m),
+        ["gpt-6-astra"] = new(10m, 1m, 50m, Ultrafast: UltrafastModeCostMultiplier),
         ["gpt-6-sol"] = new(2m, 0.2m, 10m),
         ["gpt-6-luna"] = new(0.1m, 0.01m, 0.5m),
+        // GPT-5.6 standard rates from the 2026-07-30 price-performance announcement.
         ["gpt-5.6"] = new(5m, 0.5m, 30m),
         ["gpt-5.6-sol"] = new(5m, 0.5m, 30m),
-        // Standard API prices from the 2026-07-30 price-performance announcement, in USD per 1M tokens.
         ["gpt-5.6-terra"] = new(2m, 0.2m, 12m),
         ["gpt-5.6-luna"] = new(0.2m, 0.02m, 1.2m),
         ["gpt-5.5"] = new(5m, 0.5m, 30m),
@@ -48,35 +33,39 @@ public static class UsageAccounting
         ["gpt-5.4-nano"] = new(0.2m, 0.02m, 1.25m),
     };
 
+    // A displayable model ID does not imply that a price is available.
+    [GeneratedRegex(@"\Agpt-[a-z0-9]+(?:[.-][a-z0-9]+)*\z", RegexOptions.CultureInvariant)]
+    private static partial Regex GptModelId();
+
     public static string ModelCategory(string sourceModel)
     {
         ArgumentNullException.ThrowIfNull(sourceModel);
         if (sourceModel == "unknown") return UnknownAttributionCategory;
-        foreach (var family in SupportedFamilies)
-        {
-            if (sourceModel == family || (sourceModel.Length > family.Length && sourceModel[family.Length] == '-'
-                && sourceModel.StartsWith(family, StringComparison.Ordinal))) return sourceModel;
-        }
-        return OtherModelCategory;
+        return GptModelId().IsMatch(sourceModel) ? sourceModel : OtherModelCategory;
     }
+
+    // Older auto-review events may lack guardian attribution. A guardian can also use a priced GPT model.
+    public static bool IsExcluded(in UsageBucket bucket) =>
+        bucket.Model == "codex-auto-review" || bucket.ThreadType == ThreadType.GuardianReview || bucket.AgentRole == "guardian";
 
     public static string NormalizedAgentRole(ThreadType threadType, string observedRole) =>
         threadType == ThreadType.Main ? "root" : observedRole;
 
-    public static CostBreakdown CostFor(UsageEvent usageEvent) => CostFor(SingleEventBucket(usageEvent), ModelCategory(usageEvent.Model));
-
-    private static CostBreakdown CostFor(in UsageBucket bucket, string category)
+    public static CostBreakdown CostFor(UsageEvent usageEvent)
     {
-        if (category is OtherModelCategory or UnknownAttributionCategory || !Rates.TryGetValue(bucket.Model, out var rate))
+        var bucket = UsageBucket.FromEvent(usageEvent);
+        return IsExcluded(bucket) ? CostBreakdown.PricedZero : CostFor(bucket);
+    }
+
+    private static CostBreakdown CostFor(in UsageBucket bucket)
+    {
+        if (!Rates.TryGetValue(bucket.Model, out var rate))
             return CostBreakdown.UnpricedZero;
 
-        var isGpt62 = bucket.Model is "gpt-6.2-astra" or "gpt-6.2-sol";
         decimal? speedMultiplier = bucket.ServiceTier switch
         {
-            ServiceTier.Fast => isGpt62 ? 2m : FastModeCostMultiplier,
-            ServiceTier.Ultrafast when isGpt62 => 6m,
-            ServiceTier.Ultrafast when bucket.Model is "gpt-6-astra" or "gpt-6.1-sol" => UltrafastModeCostMultiplier,
-            ServiceTier.Ultrafast => null,
+            ServiceTier.Fast => rate.Fast,
+            ServiceTier.Ultrafast => rate.Ultrafast,
             _ => 1m,
         };
         if (speedMultiplier is not { } fastMultiplier)
@@ -87,18 +76,12 @@ public static class UsageAccounting
         var baselineReasoning = bucket.ReasoningOutputTokens * rate.Output / Million;
         var baselineOther = (bucket.OutputTokens - bucket.ReasoningOutputTokens) * rate.Output / Million;
         var baselineTotal = baselineUncached + baselineCached + baselineReasoning + baselineOther;
-        var isLongContext = bucket.IsLongContext && LongContextEligibleModels.Contains(bucket.Model);
-        var inputMultiplier = isLongContext ? 2m : 1m;
-        var outputMultiplier = isLongContext ? 1.5m : 1m;
-        var longAdjustedTotal = (baselineUncached + baselineCached) * inputMultiplier
-            + (baselineReasoning + baselineOther) * outputMultiplier;
-        var uncached = baselineUncached * inputMultiplier * fastMultiplier;
-        var cached = baselineCached * inputMultiplier * fastMultiplier;
-        var reasoning = baselineReasoning * outputMultiplier * fastMultiplier;
-        var other = baselineOther * outputMultiplier * fastMultiplier;
+        var uncached = baselineUncached * fastMultiplier;
+        var cached = baselineCached * fastMultiplier;
+        var reasoning = baselineReasoning * fastMultiplier;
+        var other = baselineOther * fastMultiplier;
         var total = uncached + cached + reasoning + other;
-        return new(uncached, cached, reasoning, other, total, baselineTotal,
-            longAdjustedTotal - baselineTotal, total - longAdjustedTotal, true);
+        return new(uncached, cached, reasoning, other, total, baselineTotal, total - baselineTotal, true);
     }
 
     public static UsageSummary Summarize(IEnumerable<UsageEvent> events)
@@ -106,8 +89,9 @@ public static class UsageAccounting
         var summary = new SummaryAccumulator();
         foreach (var usageEvent in events)
         {
-            var bucket = SingleEventBucket(usageEvent);
-            summary.Add(bucket, CostFor(bucket, ModelCategory(bucket.Model)), checked(bucket.InputTokens + bucket.OutputTokens));
+            var bucket = UsageBucket.FromEvent(usageEvent);
+            if (IsExcluded(bucket)) continue;
+            summary.Add(bucket, CostFor(bucket), checked(bucket.InputTokens + bucket.OutputTokens));
         }
         return summary.Build();
     }
@@ -126,7 +110,7 @@ public static class UsageAccounting
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (usageEvent.TimestampUtc >= filter.StartUtc && usageEvent.TimestampUtc < filter.EndUtc)
-                    yield return SingleEventBucket(usageEvent);
+                    yield return UsageBucket.FromEvent(usageEvent);
             }
         }
     }
@@ -150,10 +134,11 @@ public static class UsageAccounting
         foreach (var bucket in buckets)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (IsExcluded(bucket)) continue;
 
             var model = ModelCategory(bucket.Model);
             var subject = (bucket.ThreadType, AgentRole: NormalizedAgentRole(bucket.ThreadType, bucket.AgentRole));
-            var cost = CostFor(bucket, model);
+            var cost = CostFor(bucket);
             var canonical = checked(bucket.InputTokens + bucket.OutputTokens);
 
             // Facet totals describe the date scope before model and subject filtering.
@@ -179,7 +164,7 @@ public static class UsageAccounting
 
         var result = new QueryResult(
             summary.Build(),
-            modelSummaries.Select(value => new GroupRow([value.Key], value.Value.Build()))
+            modelSummaries.Select(value => new ModelUsageSummary(value.Key, value.Value.Build()))
                 .OrderByDescending(value => value.Summary.Cost.Total).ToImmutableArray(),
             roleSummaries.Select(value => new RoleUsageRow(value.Key.ThreadType, value.Key.AgentRole,
                     value.Value.Threads.Count, value.Value.Summary.Build()))
@@ -196,12 +181,6 @@ public static class UsageAccounting
         return result;
     }
 
-    private static UsageBucket SingleEventBucket(UsageEvent usageEvent) => new(
-        usageEvent.ThreadType == ThreadType.Main ? usageEvent.ConversationId : usageEvent.RolloutId,
-        usageEvent.ThreadType, usageEvent.AgentRole, usageEvent.Model, usageEvent.ServiceTier,
-        usageEvent.InputTokens > LongContextInputTokenThreshold, 1, usageEvent.InputTokens, usageEvent.CachedInputTokens,
-        usageEvent.OutputTokens, usageEvent.ReasoningOutputTokens);
-
     public static string ThreadTypeText(ThreadType threadType) => threadType switch
     {
         ThreadType.Main => "main",
@@ -210,7 +189,8 @@ public static class UsageAccounting
         _ => "unknown",
     };
 
-    private sealed record ModelRate(decimal Input, decimal CachedInput, decimal Output);
+    private sealed record ModelRate(
+        decimal Input, decimal CachedInput, decimal Output, decimal Fast = FastModeCostMultiplier, decimal? Ultrafast = null);
 
     private sealed class FacetAccumulator
     {
@@ -228,7 +208,7 @@ public static class UsageAccounting
     {
         private int _calls, _fastCalls, _unknownServiceTierCalls;
         private long _input, _cached, _output, _reasoning, _unpriced, _fastTokens, _unknownServiceTierTokens;
-        private decimal _uncachedCost, _cachedCost, _reasoningCost, _otherCost, _totalCost, _baselineCost, _longContextPremium, _fastModePremium;
+        private decimal _uncachedCost, _cachedCost, _reasoningCost, _otherCost, _totalCost, _baselineCost, _fastModePremium;
 
         public void Add(in UsageBucket bucket, CostBreakdown cost, long canonical)
         {
@@ -257,14 +237,13 @@ public static class UsageAccounting
             _otherCost += cost.OtherOutput;
             _totalCost += cost.Total;
             _baselineCost += cost.BaselineTotal;
-            _longContextPremium += cost.LongContextPremium;
             _fastModePremium += cost.FastModePremium;
         }
 
         public UsageSummary Build() => new(
             _calls, _input, _cached, checked(_input - _cached), _output, _reasoning, checked(_output - _reasoning),
             checked(_input + _output), _unpriced,
-            new(_uncachedCost, _cachedCost, _reasoningCost, _otherCost, _totalCost, _baselineCost, _longContextPremium, _fastModePremium, true),
+            new(_uncachedCost, _cachedCost, _reasoningCost, _otherCost, _totalCost, _baselineCost, _fastModePremium, true),
             _fastCalls, _fastTokens, _unknownServiceTierCalls, _unknownServiceTierTokens);
     }
 }

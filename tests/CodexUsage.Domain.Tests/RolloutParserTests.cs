@@ -33,6 +33,43 @@ public sealed class RolloutParserTests
     }
 
     [Fact]
+    public void Gpt63UsageRecordAndTokenCountDescribeOneBillableResponse()
+    {
+        var usage = new
+        {
+            input_tokens = 100,
+            cached_input_tokens = 20,
+            cache_write_input_tokens = 12,
+            output_tokens = 30,
+            reasoning_output_tokens = 10,
+            total_tokens = 130,
+        };
+        var prefix = RolloutParser.ParseChunk(Jsonl(
+            Line("session_meta", new { session_id = "main", id = "main", thread_source = "user" }),
+            TierSettings("default", "main"),
+            Line("turn_context", new { turn_id = "turn", model = "gpt-6.3-astra" }),
+            Line("token_usage_record", new
+            {
+                model = "gpt-6.3-astra",
+                thread_id = "main",
+                turn_id = "turn",
+                usage,
+                thread_token_usage = usage,
+                turn_token_usage = usage,
+            })), "main");
+        Assert.Empty(prefix.Events);
+        var completed = RolloutParser.ParseChunk(Jsonl(Line("event_msg", new
+        {
+            type = "token_count",
+            info = new { last_token_usage = usage, total_token_usage = usage, last_usage_includes_reasoning = true },
+        })), "main", prefix.State);
+        var entry = Assert.Single(completed.Events).ToUsageEvent();
+        Assert.Equal("gpt-6.3-astra", entry.Model);
+        Assert.Equal(ServiceTier.Standard, entry.ServiceTier);
+        Assert.Equal(0.001848m, UsageAccounting.CostFor(entry).Total);
+    }
+
+    [Fact]
     public void RealtimeVoiceIsMainAndMissingSubagentRoleIsUnknown()
     {
         var voice = RolloutParser.Parse(Jsonl(
@@ -73,6 +110,68 @@ public sealed class RolloutParserTests
         Assert.Equal("guardian", guardian.Metadata.AgentRole);
         Assert.Equal("/root", guardian.Metadata.AgentPath);
         Assert.Equal(ThreadType.Main, unrelatedModel.Metadata.ThreadType);
+    }
+
+    [Fact]
+    public void GuardianSourceWithoutThreadSourceRetainsTokensAtZeroCost()
+    {
+        var parsed = RolloutParser.Parse(Jsonl(
+            Line("session_meta", new { id = "audit", source = new { subagent = new { other = "guardian" } } }),
+            ThreadSettings("gpt-6.3-astra"),
+            Token([30, 4, 2, 1, 32], [30, 4, 2, 1, 32])), "audit");
+        var entry = Assert.Single(parsed.Events).ToUsageEvent();
+        Assert.Equal(ThreadType.GuardianReview, entry.ThreadType);
+        Assert.Equal("guardian", entry.AgentRole);
+        Assert.Equal("gpt-6.3-astra", entry.Model);
+        Assert.Equal(CostBreakdown.PricedZero, UsageAccounting.CostFor(entry));
+    }
+
+    [Theory]
+    [InlineData("""{"source":{"subagent":"compact"}}""")]
+    [InlineData("""{"source":{"subagent":"memory_consolidation"}}""")]
+    [InlineData("""{"source":{"internal":"memory_consolidation"}}""")]
+    [InlineData("""{"thread_source":"memory_consolidation"}""")]
+    public void MaintenanceSourcesSkipUsageIncludingAfterCheckpointRestore(string metadata)
+    {
+        using var document = JsonDocument.Parse(metadata);
+        var first = RolloutParser.ParseChunk(Jsonl(
+            Token([10, 2, 1, 0, 11], [10, 2, 1, 0, 11]),
+            Line("session_meta", document.RootElement),
+            ThreadSettings("gpt-6.3-astra"),
+            Token([30, 4, 2, 1, 32], [40, 6, 3, 1, 43])), "maintenance");
+        Assert.Empty(first.Events);
+        Assert.True(first.Metadata.IsMaintenance);
+        Assert.False(first.Metadata.IsRealtimeVoice);
+        Assert.Equal(ThreadType.Subagent, first.Metadata.ThreadType);
+        Assert.True(RolloutParserStateCodec.TryDeserialize(
+            RolloutParserStateCodec.Serialize(first.State), out var restored, out var error), error);
+        var next = RolloutParser.ParseChunk(Jsonl(
+            Token([20, 5, 3, 1, 23], [60, 11, 6, 2, 66])), "maintenance", restored);
+        Assert.Empty(next.Events);
+        Assert.Null(next.State.PreviousSnapshot);
+        Assert.Equal(0, next.State.NextTokenEventOrdinal);
+    }
+
+    [Theory]
+    [InlineData("compact")]
+    [InlineData("memory_consolidation")]
+    [InlineData("reviewer")]
+    public void OrdinaryAgentRolesAndCompactionMarkersDoNotSuppressConversationUsage(string role)
+    {
+        var parsed = RolloutParser.Parse(Jsonl(
+            Line("session_meta", new { id = "ordinary", source = new { subagent = new { thread_spawn = new { agent_role = role } } } }),
+            ThreadSettings("gpt-6.3-astra"),
+            Token([30, 4, 2, 1, 32], [30, 4, 2, 1, 32]),
+            Line("compacted", new { latest_token_usage_record = new { response_id = "prior" } }),
+            Line("response_item", new { type = "compaction" }),
+            Token([0, 0, 0, 0, 21], [30, 4, 2, 1, 32]),
+            Token([20, 5, 3, 1, 23], [50, 9, 5, 2, 55])), "ordinary");
+        Assert.False(parsed.Metadata.IsMaintenance);
+        Assert.Equal(2, parsed.Events.Length);
+        Assert.Equal(1, parsed.Diagnostics.ZeroBreakdownSnapshotsSkipped);
+        var summary = UsageAccounting.Summarize(parsed.Events.Select(entry => entry.ToUsageEvent()));
+        Assert.Equal(55, summary.CanonicalTotalTokens);
+        Assert.Equal(0.0005316m, summary.Cost.Total);
     }
 
     [Fact]

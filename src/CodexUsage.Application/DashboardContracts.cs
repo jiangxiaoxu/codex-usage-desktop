@@ -173,9 +173,7 @@ public interface IUsageDashboardService : IAsyncDisposable
 
     event EventHandler? UsageChanged;
 
-    Task<DashboardSnapshot> StartAsync(
-        DashboardQueryRequest request,
-        CancellationToken cancellationToken = default);
+    Task StartAsync(CancellationToken cancellationToken = default);
 
     Task<DashboardSnapshot> QueryAsync(
         DashboardQueryRequest request,

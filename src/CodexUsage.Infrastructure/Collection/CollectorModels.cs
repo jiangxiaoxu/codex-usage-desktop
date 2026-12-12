@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using CodexUsage.Domain;
 
 namespace CodexUsage.Infrastructure.Collection;
@@ -83,6 +84,11 @@ public sealed record CollectorStatus(
 
 public sealed record CollectorSyncResult(CollectorStatus Status, bool UsageChanged);
 
+public sealed record DashboardData(
+    CollectorStatus Status,
+    ImmutableArray<UsageBucket> Buckets,
+    IReadOnlyList<MainThreadOption> RecentMainThreads);
+
 public interface IUsageCollector : IAsyncDisposable
 {
     event EventHandler<CollectorStatus>? StatusChanged;
@@ -93,15 +99,8 @@ public interface IUsageCollector : IAsyncDisposable
 
     ValueTask<CollectorStatus> GetStatusAsync(CancellationToken cancellationToken = default);
 
-    ValueTask<IReadOnlyList<StoredUsageEvent>> QueryEventsAsync(
-        UsageEventQuery query,
-        CancellationToken cancellationToken = default);
-
-    ValueTask<IReadOnlyList<UsageBucket>> QueryUsageBucketsAsync(
-        UsageScopeQuery query,
-        CancellationToken cancellationToken = default);
-
-    ValueTask<IReadOnlyList<MainThreadOption>> QueryRecentMainThreadsAsync(
-        int maximumCount,
+    ValueTask<DashboardData> QueryDashboardAsync(
+        UsageWindow window,
+        int maximumThreads,
         CancellationToken cancellationToken = default);
 }

@@ -244,7 +244,7 @@ public static partial class RolloutParser
                             _metadata.LastActivityEpochMs,
                             ActivityEpochMilliseconds(root)),
                     };
-                    if (_metadata.IsRealtimeVoice)
+                    if (!_metadata.CollectsUsage)
                     {
                         _candidates.Clear();
                         _previousSnapshot = null;
@@ -415,7 +415,7 @@ public static partial class RolloutParser
 
         private void ProcessTokenCount(JsonElement root, JsonElement payload)
         {
-            if (_metadata.IsRealtimeVoice) return;
+            if (!_metadata.CollectsUsage) return;
             TokenTuple? usage = null, total = null;
             if (TryGetObject(payload, "info", out var info))
             {
@@ -707,25 +707,38 @@ public static partial class RolloutParser
     private static ParsedMetadata MetadataFrom(JsonElement? payload, string fallbackRolloutId)
     {
         var paginatedContinuation = PaginatedContinuationFrom(payload, fallbackRolloutId);
+        string? Top(string name) => payload is { } topPayload ? GetNonEmptyString(topPayload, name) : null;
+        var threadSource = Top("thread_source");
+        var isGuardian = threadSource == "guardian_review";
+        var isMaintenance = threadSource == "memory_consolidation";
         JsonElement spawn = default;
-        var hasSpawn = payload is { } metadata
-            && TryGetObject(metadata, "source", out var source)
-            && TryGetObject(source, "subagent", out var subagent)
-            && TryGetObject(subagent, "thread_spawn", out spawn);
-        var threadSource = payload is { } value ? GetNonEmptyString(value, "thread_source") : null;
-        var forkedFromId = payload is { } forkPayload ? GetNonEmptyString(forkPayload, "forked_from_id") : null;
-        var threadType = threadSource == "guardian_review"
+        var hasSpawn = false;
+        if (payload is { } metadata && TryGetObject(metadata, "source", out var source))
+        {
+            // Only an explicit session source identifies maintenance. Ordinary turns can also contain compaction markers.
+            var internalSource = GetNonEmptyString(source, "internal");
+            isMaintenance |= internalSource == "memory_consolidation"
+                || GetNonEmptyString(source, "subagent") is "compact" or "memory_consolidation";
+            isGuardian |= internalSource == "guardian";
+            if (TryGetObject(source, "subagent", out var subagent))
+            {
+                isGuardian |= GetNonEmptyString(subagent, "other") == "guardian";
+                hasSpawn = TryGetObject(subagent, "thread_spawn", out spawn);
+            }
+        }
+
+        var forkedFromId = Top("forked_from_id");
+        var threadType = isGuardian
             ? ThreadType.GuardianReview
-            : threadSource == "subagent" || hasSpawn
+            : threadSource == "subagent" || hasSpawn || isMaintenance
             ? ThreadType.Subagent
             : threadSource is null or "user" or "realtime_voice" or "agent_created_thread" ? ThreadType.Main : ThreadType.Unknown;
         var rolloutId = paginatedContinuation.SegmentRolloutId
-            ?? (payload is { } p ? GetNonEmptyString(p, "id") ?? fallbackRolloutId : fallbackRolloutId);
-        string? Top(string name) => payload is { } topPayload ? GetNonEmptyString(topPayload, name) : null;
+            ?? Top("id") ?? fallbackRolloutId;
         string Field(string nestedName, string topName, string fallback) =>
             hasSpawn ? GetNonEmptyString(spawn, nestedName) ?? Top(topName) ?? fallback : Top(topName) ?? fallback;
         var conversationId = paginatedContinuation.RootConversationId
-            ?? (payload is { } data ? GetNonEmptyString(data, "session_id") ?? rolloutId : rolloutId);
+            ?? Top("session_id") ?? rolloutId;
         var parentThreadId = paginatedContinuation.RootConversationId
             ?? Field("parent_thread_id", "parent_thread_id", string.Empty);
         if (threadType == ThreadType.Main && forkedFromId is not null)
@@ -754,6 +767,7 @@ public static partial class RolloutParser
                 string.Empty,
                 0)
             {
+                IsMaintenance = isMaintenance,
                 IsPaginatedContinuation = paginatedContinuation.SegmentRolloutId is not null,
                 ThreadId = Top("id"),
             },

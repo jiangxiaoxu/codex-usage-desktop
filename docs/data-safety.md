@@ -17,7 +17,7 @@ collector 只读观察 `sessions` 和 `archived_sessions`.`agents` 不被读取�
 - `UsageStore` 只写应用拥有的 SQLite ledger.
 - 测试中的 source mutation 仅作用于 disposable fixture directory,绝不指向用户真实 `.codex`.
 
-source 在 stat/read/stat window 中变化时,当前 snapshot 不会被接受.collector 记录节流后的 retry diagnostic 并等待后续 watcher event 或 reconciliation,不会修复 source.watch event 不重置该 path 的 backoff;成功处理后才清除失败状态.单个已调度且仍在允许次数内的可恢复 retry 显示为 `Retrying`;watcher 不健康、source conflict、多个 retry 或耗尽 retry 时显示为 `Degraded`.
+source 在 stat/read/stat 期间发生变化时,collector 不接受该快照,只记录节流后的诊断并重试.新通知不重置退避.当 watcher 健康且没有冲突,所有重试仍在允许次数内且已调度或正在执行时,状态为 `Retrying`.watcher 异常,源文件冲突或重试耗尽时状态为 `Degraded`.
 
 ## Consistency and recovery
 
@@ -29,7 +29,7 @@ restart checkpoint 位于应用 ledger,不写回 source.Windows file identity �
 
 自动恢复只写应用 ledger.候选必须通过双重稳定快照,metadata exact match,且 semantic relation 为 `Equal` 或 `Extension`.多个安全候选按 `Extension` 优先于 `Equal`,再按稳定 byte length、mtime 和 path 确定性选择.选定候选在单一 SQLite transaction 中替换 canonical event 与 source metadata,并只 demote 精确匹配的 conflict source.
 
-`Shorter`、`Diverged`、attribution 不一致、malformed、unstable 或其他无法建立信任的候选不会覆盖 ledger.超过 1 MiB 的完整 JSONL record 仍需由 streaming reader 验证整行语法和外层类型;只有明确的 opaque 非计费类型可安全跳过,关键、未知或损坏类型仍拒绝整个 source.应用保留最后有效 ledger,记录内部 diagnostic 并后台重试.单个仍可恢复的已调度 retry 显示为 `Retrying`;其余 retry 或 conflict 情况显示为 `Degraded`.GUI 不显示 source conflict.无论结果如何,恢复过程都不写入、修复、移动或锁定 Codex source.
+`Shorter`, `Diverged`,归因不一致,格式错误或不稳定的候选不会覆盖账本.超过 1 MiB 的完整 JSONL 记录仍需验证整行语法和外层类型.只有明确的非计费 opaque 类型可以安全跳过,关键,未知或损坏类型仍拒绝整个源文件.应用保留最后有效的账本并后台重试.页头和健康诊断显示冲突数量,详细信息保留在本地账本.恢复过程不会写入,修复,移动或锁定 Codex source.
 
 ## Local data
 
@@ -47,6 +47,6 @@ source 被 archive 或删除不会删除已采集 event.ledger 保留历史以�
 - data directory 必须位于三个 protected directory 以外.
 - 复制或恢复 `usage.sqlite` 前退出应用,并一起处理可能存在的 `-wal` 与 `-shm` companion.
 - 不要在不明确支持 SQLite WAL 的 network-synced location 中运行 live ledger.
-- degraded 状态出现时先保留 ledger 和 source,等待自动重试或重启应用.内部 source diagnostic 不在 GUI 展示.不要编辑 rollout JSONL 以强制 parse.
+- degraded 状态出现时先保留账本和源文件,等待自动重试或重启应用.不要编辑 rollout JSONL 以强制解析.
 - 旧 ledger 迁移脚本只复制、校验和备份,不会删除 source.
 - 应用默认 offline,没有 remote audit API.

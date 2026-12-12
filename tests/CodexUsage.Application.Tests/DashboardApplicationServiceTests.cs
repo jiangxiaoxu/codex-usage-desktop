@@ -10,7 +10,7 @@ namespace CodexUsage.Application.Tests;
 public sealed class DashboardApplicationServiceTests
 {
     [Fact]
-    public async Task StartAppliesInactiveEfficiencyModeBeforeCollectorAndBuildsSummary()
+    public async Task StartupAppliesEfficiencyModeAndDefersReadsUntilTheFirstDashboardQuery()
     {
         var order = new List<string>();
         var collector = new FakeCollector(order);
@@ -18,9 +18,12 @@ public sealed class DashboardApplicationServiceTests
         await using var service = new DashboardApplicationService(collector, efficiency);
         var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
 
-        var snapshot = await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
+        Assert.Equal(0, collector.QueryCount);
+        var snapshot = await service.QueryAsync(new DashboardQueryRequest(end.AddHours(-1), end));
 
         Assert.Equal(["efficiency:Efficiency", "start"], order);
+        Assert.Equal(1, collector.QueryCount);
         Assert.Equal(ProcessExecutionMode.Efficiency, snapshot.EfficiencyMode.Mode);
         Assert.True(snapshot.EfficiencyMode.IsFullyApplied);
         Assert.Equal(110, snapshot.Result.Summary.CanonicalTotalTokens);
@@ -31,13 +34,28 @@ public sealed class DashboardApplicationServiceTests
     }
 
     [Fact]
+    public async Task HalfOpenWindowPreservesFractionalMillisecondBoundaries()
+    {
+        var collector = new FakeCollector([]);
+        await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
+        await service.StartAsync();
+
+        await service.QueryAsync(new DashboardQueryRequest(
+            DateTimeOffset.UnixEpoch.AddMilliseconds(100).AddTicks(1),
+            DateTimeOffset.UnixEpoch.AddMilliseconds(200).AddTicks(1)));
+
+        Assert.Equal(new UsageWindow(101, 201), collector.LastQuery);
+    }
+
+    [Fact]
     public async Task EfficiencyFailureDoesNotPreventCollectorStartup()
     {
         var collector = new FakeCollector([]);
         await using var service = new DashboardApplicationService(collector, new ThrowingEfficiencyMode());
         var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
 
-        var snapshot = await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
+        var snapshot = await service.QueryAsync(new DashboardQueryRequest(end.AddHours(-1), end));
 
         Assert.False(snapshot.EfficiencyMode.IsFullyApplied);
         Assert.Contains("access denied", snapshot.EfficiencyMode.Message, StringComparison.Ordinal);
@@ -55,7 +73,8 @@ public sealed class DashboardApplicationServiceTests
         var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
 
         await service.SetProcessExecutionModeAsync(ProcessExecutionMode.Interactive);
-        var snapshot = await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
+        var snapshot = await service.QueryAsync(new DashboardQueryRequest(end.AddHours(-1), end));
 
         Assert.Equal(["efficiency:Interactive", "start"], order);
         Assert.Equal(ProcessExecutionMode.Interactive, snapshot.EfficiencyMode.Mode);
@@ -95,8 +114,7 @@ public sealed class DashboardApplicationServiceTests
         var collector = new FakeCollector([]);
         var efficiency = new ControlledEfficiencyMode();
         await using var service = new DashboardApplicationService(collector, efficiency);
-        var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
-        await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
         var statuses = new List<DashboardApplicationStatus>();
         service.StatusChanged += (_, status) => statuses.Add(status);
 
@@ -125,7 +143,7 @@ public sealed class DashboardApplicationServiceTests
         var collector = new FakeCollector([]);
         await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
         var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
-        await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
 
         var snapshot = await service.QueryAsync(new DashboardQueryRequest(
             end.AddHours(-1),
@@ -144,11 +162,11 @@ public sealed class DashboardApplicationServiceTests
         var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
         const string threadId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
 
-        await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
         var snapshot = await service.QueryAsync(new DashboardQueryRequest(
             end.AddHours(-1), end, MainThreadConversationId: threadId));
 
-        Assert.Equal(threadId, collector.LastQuery?.MainThreadConversationId);
+        Assert.Equal(threadId, collector.LastQuery.MainThreadConversationId);
         Assert.Equal(20, collector.LastRecentMainThreadMaximumCount);
         var option = Assert.Single(snapshot.RecentMainThreads);
         Assert.Equal("conversation", option.ConversationId);
@@ -156,25 +174,11 @@ public sealed class DashboardApplicationServiceTests
     }
 
     [Fact]
-    public async Task QueryUsesHalfOpenBoundsAtStoredMillisecondPrecision()
-    {
-        var collector = new FakeCollector([]);
-        await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
-        var time = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
-
-        await service.StartAsync(new DashboardQueryRequest(time.AddTicks(1), time.AddMilliseconds(1).AddTicks(1)));
-
-        var epoch = time.ToUnixTimeMilliseconds();
-        Assert.Equal(new UsageScopeQuery(epoch + 1, epoch + 2, null), collector.LastQuery);
-    }
-
-    [Fact]
     public async Task ChangedCollectorUsageRevisionRaisesUsageChanged()
     {
         var collector = new FakeCollector([]);
         await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
-        var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
-        await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
         var changes = 0;
         service.UsageChanged += (_, _) => changes++;
 
@@ -190,8 +194,7 @@ public sealed class DashboardApplicationServiceTests
     {
         var collector = new FakeCollector([]);
         await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
-        var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
-        await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
         var changes = 0;
         service.UsageChanged += (_, _) => changes++;
 
@@ -205,8 +208,7 @@ public sealed class DashboardApplicationServiceTests
     {
         var collector = new FakeCollector([]);
         await using var service = new DashboardApplicationService(collector, new FakeEfficiencyMode([]));
-        var end = DateTimeOffset.Parse("2026-07-30T04:00:00Z");
-        await service.StartAsync(new DashboardQueryRequest(end.AddHours(-1), end));
+        await service.StartAsync();
         var statuses = 0;
         var changes = 0;
         service.StatusChanged += (_, _) => statuses++;
@@ -370,7 +372,7 @@ public sealed class DashboardApplicationServiceTests
 
         public int QueryCount { get; private set; }
 
-        public UsageScopeQuery? LastQuery { get; private set; }
+        public UsageWindow LastQuery { get; private set; }
 
         public int? LastRecentMainThreadMaximumCount { get; private set; }
 
@@ -396,49 +398,21 @@ public sealed class DashboardApplicationServiceTests
             return ValueTask.FromResult(_status);
         }
 
-        public ValueTask<IReadOnlyList<StoredUsageEvent>> QueryEventsAsync(
-            UsageEventQuery query,
-            CancellationToken cancellationToken = default) => throw new NotSupportedException();
-
-        public ValueTask<IReadOnlyList<UsageBucket>> QueryUsageBucketsAsync(
-            UsageScopeQuery query,
+        public ValueTask<DashboardData> QueryDashboardAsync(
+            UsageWindow window,
+            int maximumThreads,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             QueryCount++;
-            LastQuery = query;
-            IReadOnlyList<UsageBucket> buckets =
-            [
-                new(
-                    "conversation",
-                    ThreadType.Main,
-                    "root",
-                    "gpt-5.6-sol",
-                    ServiceTier.Unknown,
-                    false,
-                    1,
-                    100,
-                    40,
-                    10,
-                    5),
-            ];
-            return ValueTask.FromResult(buckets);
-        }
-
-        public ValueTask<IReadOnlyList<MainThreadOption>> QueryRecentMainThreadsAsync(
-            int maximumCount,
-            CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            LastRecentMainThreadMaximumCount = maximumCount;
-            return ValueTask.FromResult<IReadOnlyList<MainThreadOption>>(
-            [
-                new MainThreadOption(
-                    "conversation",
-                    "Codex",
-                    "测试线程",
-                    DateTimeOffset.Parse("2026-07-30T03:30:00Z")),
-            ]);
+            LastQuery = window;
+            LastRecentMainThreadMaximumCount = maximumThreads;
+            var time = DateTimeOffset.Parse("2026-07-30T03:30:00Z");
+            return ValueTask.FromResult(new DashboardData(
+                _status,
+                [new UsageBucket("gpt-5.6-sol", ServiceTier.Unknown, 1, 100, 40, 10, 5,
+                    ThreadType.Main, "root", "conversation")],
+                [new MainThreadOption("conversation", "Codex", "测试线程", time)]));
         }
 
         public ValueTask DisposeAsync()

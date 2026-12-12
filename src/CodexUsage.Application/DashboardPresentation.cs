@@ -266,24 +266,21 @@ public sealed record CoveragePresentation(
 }
 
 public readonly record struct DashboardCostMultiplierPresentation(
-    string LongContextCostMultiplier,
     string FastModeCostMultiplier,
     string Share)
 {
     public static DashboardCostMultiplierPresentation From(
         decimal cost,
         decimal totalCost,
-        decimal? longContextCostMultiplier,
         decimal? fastModeCostMultiplier,
         bool priced)
     {
-        var longContextRate = longContextCostMultiplier is { } longMultiplier ? $"×{longMultiplier:N2}" : "—";
         var fastRate = fastModeCostMultiplier is { } fastMultiplier ? $"×{fastMultiplier:N2}" : "—";
-        if (!priced && longContextCostMultiplier is null && fastModeCostMultiplier is null)
-            return new(longContextRate, fastRate, "—");
+        if (!priced && fastModeCostMultiplier is null)
+            return new(fastRate, "—");
 
         var share = totalCost > 0 ? $"{cost / totalCost:P1}" : "0.0%";
-        return new(longContextRate, fastRate, share);
+        return new(fastRate, share);
     }
 }
 
@@ -304,16 +301,15 @@ public static class DashboardSubjectOrdering
     public static int SemanticOrder(string threadType, string role) => (threadType, role) switch
     {
         ("main", "root") => 0,
-        ("guardian_review", "guardian") => 1,
-        ("subagent", "worker") => 2,
-        ("subagent", "reviewer") => 3,
-        ("subagent", "explorer") => 4,
-        ("subagent", "scout") => 5,
-        ("subagent", "awaiter") => 6,
-        ("subagent", "scoped_worker") => 7,
-        ("subagent", "simple_worker") => 8,
-        ("subagent", "unknown") => 9,
-        _ => 10,
+        ("subagent", "worker") => 1,
+        ("subagent", "reviewer") => 2,
+        ("subagent", "explorer") => 3,
+        ("subagent", "scout") => 4,
+        ("subagent", "awaiter") => 5,
+        ("subagent", "scoped_worker") => 6,
+        ("subagent", "simple_worker") => 7,
+        ("subagent", "unknown") => 8,
+        _ => 9,
     };
 }
 

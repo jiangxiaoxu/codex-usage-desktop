@@ -30,13 +30,14 @@ public sealed class UsageCollector : IUsageCollector
     private readonly string _sessionIndexPath;
     private readonly Channel<CollectorCommand> _commands;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private readonly Task _ownerTask;
     private readonly Dictionary<string, SourceRuntime> _runtimeByPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SourceFileRecord> _sourcesByPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<string>> _sourceKeysByRollout = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _canonicalByRollout = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _pendingPaths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _watcherInbox = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _watcherInbox = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _sessionIndexTitles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RetryState> _retryStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FailureDiagnosticState> _failureDiagnostics = new(StringComparer.OrdinalIgnoreCase);
@@ -58,8 +59,6 @@ public sealed class UsageCollector : IUsageCollector
     private PeriodicTimer? _heartbeatTimer;
     private Task? _inventoryTimerTask;
     private Task? _heartbeatTimerTask;
-    private CancellationTokenSource? _watcherDrain;
-    private long _watcherDrainGeneration;
     private string? _runId;
     private long _runStartedEpochMs;
     private long? _lastSuccessfulInventoryEpochMs;
@@ -76,6 +75,7 @@ public sealed class UsageCollector : IUsageCollector
     private ObservationCoverage _coverage = ObservationCoverage.Baseline;
     private ObservationGap? _gap;
     private bool _started;
+    private bool _checkpointsRehydrated;
     private bool _stopping;
     private WatcherMonitorState _watcherState = WatcherMonitorState.Healthy;
     private int _watcherRecoveryGeneration;
@@ -89,10 +89,13 @@ public sealed class UsageCollector : IUsageCollector
     private long _fullReconcileBytesRead;
     private long _appendBytesRead;
     private int _watcherWakeQueued;
+    private bool _watcherDrainQueued;
     private int _sessionIndexWatcherPending;
     private bool _sessionIndexRefreshPending;
     private int _sessionIndexConsecutiveFailures;
     private long _sessionIndexRetryGeneration;
+    private string? _sessionIndexHash;
+    private bool _sessionIndexIsAuthoritative;
     private string? _watcherErrorInbox;
     private int _disposeStarted;
     private int _lifetimeDisposed;
@@ -126,7 +129,8 @@ public sealed class UsageCollector : IUsageCollector
             SingleWriter = false,
             AllowSynchronousContinuations = false,
         });
-        _ownerTask = RunOwnerAsync(_lifetime.Token);
+        _lifetimeToken = _lifetime.Token;
+        _ownerTask = RunOwnerAsync(_lifetimeToken);
     }
 
     public event EventHandler<CollectorStatus>? StatusChanged;
@@ -146,14 +150,13 @@ public sealed class UsageCollector : IUsageCollector
     {
         ArgumentNullException.ThrowIfNull(query);
         return RequestAsync<IReadOnlyList<StoredUsageEvent>>(
-            (completion, token) => new QueryCommand(query, completion, token), cancellationToken);
+            (completion, token) => new LedgerQuery<IReadOnlyList<StoredUsageEvent>>(
+                store =>
+                {
+                    _testHooks?.BeforeQuery?.Invoke();
+                    return store.QueryEvents(query, token);
+                }, completion, token), cancellationToken);
     }
-
-    public ValueTask<IReadOnlyList<UsageBucket>> QueryUsageBucketsAsync(
-        UsageScopeQuery query,
-        CancellationToken cancellationToken = default) =>
-        RequestAsync<IReadOnlyList<UsageBucket>>(
-            (completion, token) => new QueryUsageBucketsCommand(query, completion, token), cancellationToken);
 
     public ValueTask<IReadOnlyList<MainThreadOption>> QueryRecentMainThreadsAsync(
         int maximumCount,
@@ -161,7 +164,24 @@ public sealed class UsageCollector : IUsageCollector
     {
         if (maximumCount <= 0) throw new ArgumentOutOfRangeException(nameof(maximumCount));
         return RequestAsync<IReadOnlyList<MainThreadOption>>(
-            (completion, token) => new QueryRecentMainThreadsCommand(maximumCount, completion, token), cancellationToken);
+            (completion, token) => new LedgerQuery<IReadOnlyList<MainThreadOption>>(
+                store => store.QueryRecentMainThreads(maximumCount, token), completion, token), cancellationToken);
+    }
+
+    public ValueTask<DashboardData> QueryDashboardAsync(
+        UsageWindow window,
+        int maximumThreads,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumThreads);
+        return RequestAsync<DashboardData>(
+            (completion, token) => new LedgerQuery<DashboardData>(store =>
+            {
+                _testHooks?.BeforeQuery?.Invoke();
+                var buckets = store.QueryUsageBuckets(window, token);
+                var threads = store.QueryRecentMainThreads(maximumThreads, token);
+                return new DashboardData(CreateStatus(), buckets, threads);
+            }, completion, token), cancellationToken);
     }
 
     public async ValueTask DisposeAsync()
@@ -261,6 +281,9 @@ public sealed class UsageCollector : IUsageCollector
                     case WatcherWakeCommand:
                         DrainWatcherInbox();
                         break;
+                    case WatcherErrorCommand:
+                        HandleWatcherError();
+                        break;
                     case WatcherRecoveryCommand recovery when recovery.Generation == _watcherRecoveryGeneration
                         && _started && !_stopping:
                         AttemptWatcherRecovery();
@@ -271,24 +294,23 @@ public sealed class UsageCollector : IUsageCollector
                         _watcherReconciliationQueued = false;
                         await RunBackgroundInventoryAsync(cancellationToken).ConfigureAwait(false);
                         break;
-                    case DrainWatcherCommand drain when drain.Generation == _watcherDrainGeneration:
-                        _watcherDrain?.Dispose();
-                        _watcherDrain = null;
+                    case DrainWatcherCommand:
+                        _watcherDrainQueued = false;
                         await DrainWatcherPathsAsync(cancellationToken).ConfigureAwait(false);
                         break;
                     case SessionIndexRetryCommand retry when retry.Generation == _sessionIndexRetryGeneration
                         && _sessionIndexConsecutiveFailures > 0:
                         _sessionIndexRefreshPending = true;
-                        ScheduleWatcherDrain(immediate: true);
+                        QueueWatcherDrain();
                         break;
                     case RetryPathCommand retry:
-                        if (_retryStates.TryGetValue(NormalizeKey(retry.FilePath), out var retryState)
+                        if (_retryStates.TryGetValue(Path.GetFullPath(retry.FilePath), out var retryState)
                             && retryState.Generation == retry.Generation
                             && retryState.Scheduled)
                         {
                             retryState.Scheduled = false;
                             retryState.InFlight = AddPendingPath(retry.FilePath);
-                            if (retryState.InFlight) ScheduleWatcherDrain(immediate: true);
+                            if (retryState.InFlight) QueueWatcherDrain();
                         }
                         break;
                     case HeartbeatCommand:
@@ -300,20 +322,8 @@ public sealed class UsageCollector : IUsageCollector
                     case StatusCommand status:
                         status.Completion.TrySetResult(CreateStatus());
                         break;
-                    case QueryCommand query when query.CancellationToken.IsCancellationRequested:
-                        query.Completion.TrySetCanceled(query.CancellationToken);
-                        break;
-                    case QueryCommand query:
-                        CompleteQuery(query);
-                        break;
-                    case QueryUsageBucketsCommand query:
-                        CompleteUsageBucketsQuery(query);
-                        break;
-                    case QueryRecentMainThreadsCommand query when query.CancellationToken.IsCancellationRequested:
-                        query.Completion.TrySetCanceled(query.CancellationToken);
-                        break;
-                    case QueryRecentMainThreadsCommand query:
-                        CompleteRecentMainThreadsQuery(query);
+                    case LedgerQuery query:
+                        query.Execute(this);
                         break;
                 }
             }
@@ -329,9 +339,10 @@ public sealed class UsageCollector : IUsageCollector
         }
     }
 
-    private async Task<CollectorStatus> StartCoreAsync(CancellationToken cancellationToken)
+    private Task<CollectorStatus> StartCoreAsync(CancellationToken cancellationToken)
     {
         if (_started) throw new InvalidOperationException("Collector is already started.");
+        cancellationToken.ThrowIfCancellationRequested();
         _store = new UsageStore(_options.DatabasePath, protectedPathPolicy: ProtectedPathPolicy.ForCodexHome(_options.CodexHome));
         _runStartedEpochMs = NowEpochMs();
         var previousRun = _store.GetLatestCollectorRun();
@@ -359,7 +370,6 @@ public sealed class UsageCollector : IUsageCollector
 
         _runId = Guid.NewGuid().ToString();
         _store.BeginCollectorRun(new CollectorRunStartInput(_runId, "application-session", _runStartedEpochMs));
-        await RehydrateCheckpointsAsync(cancellationToken).ConfigureAwait(false);
         _started = true;
         if (_options.EnableWatchers && !StartWatchers())
         {
@@ -369,49 +379,57 @@ public sealed class UsageCollector : IUsageCollector
         StartTimers();
         _phase = CollectorPhase.Syncing;
         _message = "Ledger ready; initial inventory queued";
-        PublishStatus();
+        var status = CreateStatus();
+        PublishStatus(status);
         if (!_commands.Writer.TryWrite(new InitialInventoryCommand()))
             throw new ObjectDisposedException(nameof(UsageCollector));
-        return CreateStatus();
+        return Task.FromResult(status);
     }
 
-    private async Task RehydrateCheckpointsAsync(CancellationToken cancellationToken)
+    private async Task RehydrateCheckpointsAsync(InventoryYieldTracker yields, CancellationToken cancellationToken)
     {
         var store = RequireStore();
+        var slice = new CooperativeSlice(_options, yields, YieldToMailboxAsync);
+        byte[]? buffer = null;
         var hits = 0;
         var misses = 0;
         long bytesRead = 0;
-        foreach (var checkpoint in store.ListRolloutCheckpoints())
+        var afterFilePath = string.Empty;
+        while (store.ListRolloutCheckpoints(afterFilePath, _options.CooperativeItemLimit) is { Count: > 0 } checkpoints)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            CheckpointRehydrateResult result;
-            try
+            buffer ??= new byte[BoundaryWindowBytes + RolloutParser.CooperativeHardMaximumRecordBytes];
+            foreach (var checkpoint in checkpoints)
             {
-                result = await TryRehydrateCheckpointAsync(checkpoint, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                CheckpointRehydrateResult result;
+                try
+                {
+                    result = await TryRehydrateCheckpointAsync(checkpoint, buffer, slice, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (IsCheckpointSourceAccessFailure(exception))
+                {
+                    result = CheckpointRehydrateResult.Miss($"Checkpoint source is unavailable: {exception.Message}");
+                }
+                bytesRead = checked(bytesRead + result.BytesRead);
+                if (result.Runtime is { } runtime)
+                {
+                    _runtimeByPath[Path.GetFullPath(checkpoint.FilePath)] = runtime;
+                    hits++;
+                }
+                else
+                {
+                    misses++;
+                    store.DeleteRolloutCheckpoint(checkpoint.FilePath);
+                    AddDiagnostic(
+                        checkpoint.FilePath,
+                        "checkpoint-invalidated",
+                        result.Reason ?? "Checkpoint validation failed.",
+                        DiagnosticSeverity.Info);
+                }
+                await slice.ItemProcessedAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception exception) when (IsCheckpointSourceAccessFailure(exception))
-            {
-                result = CheckpointRehydrateResult.Miss($"Checkpoint source is unavailable: {exception.Message}");
-            }
-            bytesRead = checked(bytesRead + result.BytesRead);
-            if (result.Runtime is { } runtime)
-            {
-                _runtimeByPath[NormalizeKey(checkpoint.FilePath)] = runtime;
-                hits++;
-                continue;
-            }
-
-            misses++;
-            store.DeleteRolloutCheckpoint(checkpoint.FilePath);
-            AddDiagnostic(
-                checkpoint.FilePath,
-                "checkpoint-invalidated",
-                result.Reason ?? "Checkpoint validation failed.",
-                DiagnosticSeverity.Info);
+            if (checkpoints.Count < _options.CooperativeItemLimit) break;
+            afterFilePath = checkpoints[^1].FilePath;
         }
 
         if (hits > 0 || misses > 0)
@@ -432,6 +450,8 @@ public sealed class UsageCollector : IUsageCollector
 
     private async Task<CheckpointRehydrateResult> TryRehydrateCheckpointAsync(
         RolloutCheckpointRecord checkpoint,
+        Memory<byte> buffer,
+        CooperativeSlice slice,
         CancellationToken cancellationToken)
     {
         if (checkpoint.CheckpointFormatRevision != RolloutParserStateCodec.FormatRevision)
@@ -440,7 +460,7 @@ public sealed class UsageCollector : IUsageCollector
             return CheckpointRehydrateResult.Miss("Parser revision changed.");
         if (checkpoint.SourceIdentity.Kind != SourceIdentityKind.WindowsFileId)
             return CheckpointRehydrateResult.Miss("Source filesystem identity is unavailable; full reconciliation is required.");
-        if (!_sourcesByPath.TryGetValue(NormalizeKey(checkpoint.FilePath), out var source)
+        if (!_sourcesByPath.TryGetValue(Path.GetFullPath(checkpoint.FilePath), out var source)
             || !source.IsPresent
             || source.CanonicalStatus != CanonicalStatus.Canonical
             || !string.Equals(source.RolloutId, checkpoint.RolloutId, StringComparison.Ordinal)
@@ -463,9 +483,7 @@ public sealed class UsageCollector : IUsageCollector
             return CheckpointRehydrateResult.Miss("Checkpoint parser metadata does not match the rollout.");
         if (state.ForkReplay.Status == ForkReplayStatus.Unproven)
             return CheckpointRehydrateResult.Miss("Checkpoint fork replay state is unproven.");
-        var eventCursor = RequireStore().GetRolloutEventCursor(checkpoint.RolloutId);
-        if (eventCursor.EventCount != state.NextTokenEventOrdinal
-            || eventCursor.NextTokenEventOrdinal != state.NextTokenEventOrdinal)
+        if (checkpoint.LedgerEventCount != state.NextTokenEventOrdinal)
             return CheckpointRehydrateResult.Miss("Checkpoint parser ordinal does not match the ledger event cursor.");
         if (state.NextTokenEventOrdinal > 0 && state.PreviousSnapshot is null)
             return CheckpointRehydrateResult.Miss("Checkpoint parser cumulative token snapshot is missing.");
@@ -477,7 +495,7 @@ public sealed class UsageCollector : IUsageCollector
             && before.ModifiedAtEpochMs != checkpoint.ObservedModifiedAtEpochMs)
             return CheckpointRehydrateResult.Miss("Checkpoint source was truncated or rewritten.");
         var boundaryLength = checked((int)Math.Min(BoundaryWindowBytes, checkpoint.StableCompleteOffset));
-        var boundaryBytes = new byte[boundaryLength];
+        var boundaryBytes = buffer[..boundaryLength];
         await using var stream = OpenReadOnlyShared(checkpoint.FilePath);
         if (stream.Length != before.Size)
             return CheckpointRehydrateResult.Miss("Checkpoint source changed before validation.");
@@ -487,14 +505,18 @@ public sealed class UsageCollector : IUsageCollector
         stream.Position = checkpoint.StableCompleteOffset - boundaryLength;
         await ReadStreamCooperativelyAsync(stream, boundaryBytes, null, cancellationToken).ConfigureAwait(false);
         long validationBytes = boundaryLength;
-        if (checkpoint.StableCompleteOffset > 0 && boundaryBytes[^1] != (byte)'\n')
+        if (checkpoint.StableCompleteOffset > 0 && boundaryBytes.Span[^1] != (byte)'\n')
             return new CheckpointRehydrateResult(null, "Checkpoint stable offset is not newline-terminated.", validationBytes);
+        var boundaryHash = Convert.ToHexString(SHA256.HashData(boundaryBytes.Span)).ToLowerInvariant();
+        if (!string.Equals(boundaryHash, checkpoint.BoundaryHash, StringComparison.Ordinal))
+            return new CheckpointRehydrateResult(null, "Checkpoint boundary hash changed.", validationBytes);
         var reverse = await ReconcileLatestTokenAsync(
             stream,
-            checkpoint.StableCompleteOffset,
-            checkpoint.RolloutId,
+            checkpoint,
             state,
-            RequireStore().GetRolloutLedgerTail(checkpoint.RolloutId),
+            boundaryBytes,
+            buffer[BoundaryWindowBytes..],
+            slice,
             cancellationToken).ConfigureAwait(false);
         validationBytes = checked(validationBytes + reverse.BytesRead);
         if (!reverse.Succeeded)
@@ -502,10 +524,6 @@ public sealed class UsageCollector : IUsageCollector
         var after = GetFileStat(checkpoint.FilePath);
         if (before != after || stream.Length != before.Size)
             return new CheckpointRehydrateResult(null, "Checkpoint source changed during validation.", validationBytes);
-        var boundaryHash = Convert.ToHexString(SHA256.HashData(boundaryBytes)).ToLowerInvariant();
-        if (!string.Equals(boundaryHash, checkpoint.BoundaryHash, StringComparison.Ordinal))
-            return new CheckpointRehydrateResult(null, "Checkpoint boundary hash changed.", validationBytes);
-
         return new CheckpointRehydrateResult(
             new SourceRuntime(
                 checkpoint.RolloutId,
@@ -522,12 +540,14 @@ public sealed class UsageCollector : IUsageCollector
 
     private async Task<ReverseTokenReconciliationResult> ReconcileLatestTokenAsync(
         FileStream stream,
-        long stableCompleteOffset,
-        string fallbackRolloutId,
+        RolloutCheckpointRecord checkpoint,
         RolloutParserState state,
-        RolloutLedgerTail? ledgerTail,
+        Memory<byte> block,
+        Memory<byte> splitLine,
+        CooperativeSlice slice,
         CancellationToken cancellationToken)
     {
+        var ledgerTail = checkpoint.LedgerTail;
         if (state.NextTokenEventOrdinal == 0)
         {
             return state.PreviousSnapshot is null && ledgerTail is null
@@ -540,28 +560,41 @@ public sealed class UsageCollector : IUsageCollector
         }
 
         long bytesRead = 0;
-        var lineEnd = stableCompleteOffset == 0 ? 0 : stableCompleteOffset - 1;
-        while (lineEnd > 0)
+        var blockStart = checkpoint.StableCompleteOffset - block.Length;
+        var lineEnd = block.Length - 1;
+        var suffixLength = 0;
+        while (lineEnd >= 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var boundary = await FindPreviousLineBoundaryAsync(
-                stream, lineEnd, bytesRead, cancellationToken).ConfigureAwait(false);
-            bytesRead = checked(bytesRead + boundary.BytesRead);
-            if (boundary.BudgetExceeded)
-                return new ReverseTokenReconciliationResult(false,
-                    "Reverse token reconciliation exceeded its bounded read budget.", bytesRead);
-            var lineLength = lineEnd - boundary.LineStart;
-            if (lineLength > 0 && lineLength <= RolloutParser.CooperativeHardMaximumRecordBytes)
+            await slice.ItemProcessedAsync(cancellationToken).ConfigureAwait(false);
+            var newline = block.Span[..lineEnd].LastIndexOf((byte)'\n');
+            var line = block[(newline + 1)..lineEnd];
+            var lineLength = checked(line.Length + suffixLength);
+            var needsEarlierBlock = newline < 0 && blockStart > 0;
+            // Only a split line needs a copy. Oversized lines retain just their length.
+            if ((needsEarlierBlock || suffixLength > 0) && lineLength <= splitLine.Length)
             {
-                if (bytesRead + lineLength > ReverseReconciliationMaximumBytes)
+                line.CopyTo(splitLine[^lineLength..]);
+                line = splitLine[^lineLength..];
+            }
+            if (needsEarlierBlock)
+            {
+                suffixLength = lineLength;
+                var length = (int)Math.Min(BoundaryWindowBytes, blockStart);
+                blockStart -= length;
+                if (checkpoint.StableCompleteOffset - blockStart > ReverseReconciliationMaximumBytes)
                     return new ReverseTokenReconciliationResult(false,
                         "Reverse token reconciliation exceeded its bounded read budget.", bytesRead);
-                var line = new byte[checked((int)lineLength)];
-                stream.Position = boundary.LineStart;
-                await stream.ReadExactlyAsync(line, cancellationToken).ConfigureAwait(false);
-                _testHooks?.SourceBytesRead?.Invoke(line.Length);
-                bytesRead = checked(bytesRead + line.Length);
-                var parsed = ParseReverseTokenLine(line, fallbackRolloutId);
+                block = block[..length];
+                stream.Position = blockStart;
+                await ReadStreamCooperativelyAsync(stream, block, null, cancellationToken).ConfigureAwait(false);
+                bytesRead += length;
+                lineEnd = length;
+                continue;
+            }
+            if (lineLength > 0 && lineLength <= splitLine.Length)
+            {
+                var parsed = ParseReverseTokenLine(line, checkpoint.RolloutId);
                 if (parsed.Disposition == ReverseLineDisposition.Malformed)
                     return new ReverseTokenReconciliationResult(false,
                         "Reverse token reconciliation encountered malformed stable JSONL.", bytesRead);
@@ -573,52 +606,21 @@ public sealed class UsageCollector : IUsageCollector
                     if (!string.Equals(token.CumulativeSnapshot, state.PreviousSnapshot, StringComparison.Ordinal))
                         return new ReverseTokenReconciliationResult(false,
                             "Latest source cumulative token snapshot differs from the checkpoint.", bytesRead);
-                    if (ledgerTail is not null && TokenTailMatches(token, ledgerTail))
+                    if (TokenTailMatches(token, ledgerTail))
                         return new ReverseTokenReconciliationResult(true, null, bytesRead);
                 }
             }
-            lineEnd = boundary.PreviousLineEnd;
+            suffixLength = 0;
+            lineEnd = newline;
         }
 
-        return state.PreviousSnapshot is null && ledgerTail is null
-            ? new ReverseTokenReconciliationResult(true, null, bytesRead)
-            : new ReverseTokenReconciliationResult(false,
-                "Latest checkpoint token snapshot was not found in the bounded source tail.", bytesRead);
+        return new ReverseTokenReconciliationResult(false,
+            "Latest checkpoint token snapshot was not found in the bounded source tail.", bytesRead);
     }
 
-    private async Task<ReverseLineBoundaryResult> FindPreviousLineBoundaryAsync(
-        FileStream stream,
-        long lineEnd,
-        long bytesAlreadyRead,
-        CancellationToken cancellationToken)
+    private static ReverseLineParseResult ParseReverseTokenLine(ReadOnlyMemory<byte> line, string fallbackRolloutId)
     {
-        var searchEnd = lineEnd;
-        long callBytesRead = 0;
-        while (searchEnd > 0)
-        {
-            var chunkLength = checked((int)Math.Min(BoundaryWindowBytes, searchEnd));
-            if (bytesAlreadyRead + callBytesRead + chunkLength > ReverseReconciliationMaximumBytes)
-                return new ReverseLineBoundaryResult(0, 0, 0, true);
-            var chunkStart = searchEnd - chunkLength;
-            var chunk = new byte[chunkLength];
-            stream.Position = chunkStart;
-            await stream.ReadExactlyAsync(chunk, cancellationToken).ConfigureAwait(false);
-            _testHooks?.SourceBytesRead?.Invoke(chunkLength);
-            callBytesRead = checked(callBytesRead + chunkLength);
-            var newline = Array.LastIndexOf(chunk, (byte)'\n');
-            if (newline >= 0)
-            {
-                var previousLineEnd = chunkStart + newline;
-                return new ReverseLineBoundaryResult(previousLineEnd + 1, previousLineEnd, callBytesRead, false);
-            }
-            searchEnd = chunkStart;
-        }
-        return new ReverseLineBoundaryResult(0, 0, callBytesRead, false);
-    }
-
-    private static ReverseLineParseResult ParseReverseTokenLine(byte[] line, string fallbackRolloutId)
-    {
-        if (line.All(value => value is (byte)' ' or (byte)'\t' or (byte)'\r'))
+        if (line.Span.IndexOfAnyExcept((byte)' ', (byte)'\t', (byte)'\r') < 0)
             return new ReverseLineParseResult(ReverseLineDisposition.NonToken, null);
         try
         {
@@ -628,12 +630,12 @@ public sealed class UsageCollector : IUsageCollector
                 return new ReverseLineParseResult(ReverseLineDisposition.Malformed, null);
             if (!root.TryGetProperty("type", out var outerType)
                 || outerType.ValueKind != JsonValueKind.String
-                || outerType.GetString() != "event_msg"
+                || !outerType.ValueEquals("event_msg"u8)
                 || !root.TryGetProperty("payload", out var payload)
                 || payload.ValueKind != JsonValueKind.Object
                 || !payload.TryGetProperty("type", out var payloadType)
                 || payloadType.ValueKind != JsonValueKind.String
-                || payloadType.GetString() != "token_count")
+                || !payloadType.ValueEquals("token_count"u8))
                 return new ReverseLineParseResult(ReverseLineDisposition.NonToken, null);
         }
         catch (JsonException)
@@ -642,7 +644,7 @@ public sealed class UsageCollector : IUsageCollector
         }
 
         var record = new byte[line.Length + 1];
-        line.CopyTo(record, 0);
+        line.CopyTo(record);
         record[^1] = (byte)'\n';
         var parsed = RolloutParser.Parse(record, fallbackRolloutId);
         if (parsed.Diagnostics.MalformedLines > 0 || parsed.Diagnostics.NonObjectLines > 0
@@ -774,10 +776,18 @@ public sealed class UsageCollector : IUsageCollector
         EnqueueSessionIndexObservation(args.FullPath);
     }
 
-    private void OnWatcherError(object sender, ErrorEventArgs args)
+    private void OnWatcherError(object sender, ErrorEventArgs args) => EnqueueWatcherError(args.GetException().Message);
+
+    private void EnqueueWatcherError(string message)
     {
-        Interlocked.Exchange(ref _watcherErrorInbox, args.GetException().Message);
-        SignalWatcherInbox();
+        if (Interlocked.Exchange(ref _watcherErrorInbox, message) is null)
+            _commands.Writer.TryWrite(new WatcherErrorCommand());
+    }
+
+    private void HandleWatcherError()
+    {
+        if (Interlocked.Exchange(ref _watcherErrorInbox, null) is { } error)
+            TransitionWatcherToFaulted($"Watcher error: {error}");
     }
 
     internal void EnqueueWatcherObservationForTest(string filePath) => EnqueueWatcherObservation(filePath);
@@ -787,15 +797,14 @@ public sealed class UsageCollector : IUsageCollector
     internal void EnqueueWatcherErrorForTest(string message)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
-        Interlocked.Exchange(ref _watcherErrorInbox, message);
-        SignalWatcherInbox();
+        EnqueueWatcherError(message);
     }
 
     internal (int UniquePaths, int WakeSignals) GetWatcherBufferMetricsForTest() =>
         (_watcherInbox.Count, Volatile.Read(ref _watcherWakeQueued));
 
     internal TimeSpan? GetRetryRemainingDelayForTest(string filePath) =>
-        _retryStates.TryGetValue(NormalizeKey(filePath), out var state)
+        _retryStates.TryGetValue(Path.GetFullPath(filePath), out var state)
             ? RemainingRetryDelay(state.NextAllowedRetryTimestamp)
             : null;
 
@@ -803,40 +812,36 @@ public sealed class UsageCollector : IUsageCollector
     {
         if (Volatile.Read(ref _disposeStarted) != 0 || !IsLexicallyObservedRollout(filePath)) return;
         var fullPath = Path.GetFullPath(filePath);
-        _watcherInbox[NormalizeKey(fullPath)] = fullPath;
-        SignalWatcherInbox();
+        if (_watcherInbox.TryAdd(fullPath, 0)) SignalWatcherInbox();
     }
 
     private void EnqueueSessionIndexObservation(string filePath)
     {
         if (Volatile.Read(ref _disposeStarted) != 0 || !IsLexicallyObservedSessionIndex(filePath)) return;
-        Interlocked.Exchange(ref _sessionIndexWatcherPending, 1);
-        SignalWatcherInbox();
+        if (Interlocked.Exchange(ref _sessionIndexWatcherPending, 1) == 0) SignalWatcherInbox();
     }
 
     private void SignalWatcherInbox()
     {
         if (Interlocked.CompareExchange(ref _watcherWakeQueued, 1, 0) != 0) return;
-        if (!_commands.Writer.TryWrite(new WatcherWakeCommand())) Interlocked.Exchange(ref _watcherWakeQueued, 0);
+        // The first observation sets the deadline. Continuous writes join this window without postponing it.
+        _ = EnqueueAfterDelayAsync(new WatcherWakeCommand(), _options.WatcherBatchWindow, _lifetimeToken);
     }
 
     private void DrainWatcherInbox()
     {
-        var watcherError = Interlocked.Exchange(ref _watcherErrorInbox, null);
-        if (watcherError is not null)
-            TransitionWatcherToFaulted($"Watcher error: {watcherError}");
-        foreach (var item in _watcherInbox.ToArray())
+        foreach (var filePath in _watcherInbox.Keys)
         {
-            if (_watcherInbox.TryRemove(item.Key, out var filePath)) QueueWatcherPath(filePath);
+            if (!_watcherInbox.TryRemove(filePath, out _)) continue;
+            if (_retryStates.TryGetValue(filePath, out var retryState)) ScheduleObservedRetry(filePath, retryState);
+            else _pendingPaths[filePath] = filePath;
         }
-        if (Interlocked.Exchange(ref _sessionIndexWatcherPending, 0) != 0)
-        {
+        if (Interlocked.Exchange(ref _sessionIndexWatcherPending, 0) != 0
+            && (_sessionIndexConsecutiveFailures == 0 || _sessionIndexConsecutiveFailures > _options.RetryAttempts))
             _sessionIndexRefreshPending = true;
-            ScheduleWatcherDrain();
-        }
         Interlocked.Exchange(ref _watcherWakeQueued, 0);
-        if (!_watcherInbox.IsEmpty || Volatile.Read(ref _watcherErrorInbox) is not null
-            || Volatile.Read(ref _sessionIndexWatcherPending) != 0) SignalWatcherInbox();
+        if (!_watcherInbox.IsEmpty || Volatile.Read(ref _sessionIndexWatcherPending) != 0) SignalWatcherInbox();
+        if (_pendingPaths.Count > 0 || _sessionIndexRefreshPending) QueueWatcherDrain();
     }
 
     private void TransitionWatcherToFaulted(string message)
@@ -882,7 +887,7 @@ public sealed class UsageCollector : IUsageCollector
         _ = EnqueueAfterDelayAsync(
             new WatcherRecoveryCommand(generation),
             TimeSpan.FromMilliseconds(delayMilliseconds),
-            _lifetime.Token);
+            _lifetimeToken);
     }
 
     private void ScheduleWatcherReconciliation()
@@ -900,7 +905,7 @@ public sealed class UsageCollector : IUsageCollector
         _ = EnqueueAfterDelayAsync(
             new WatcherReconciliationCommand(generation),
             TimeSpan.FromMilliseconds(delayMilliseconds),
-            _lifetime.Token);
+            _lifetimeToken);
     }
 
     private void InvalidateWatcherReconciliation()
@@ -930,8 +935,8 @@ public sealed class UsageCollector : IUsageCollector
     {
         _inventoryTimer = new PeriodicTimer(_options.FullInventoryInterval);
         _heartbeatTimer = new PeriodicTimer(TimeSpan.FromMinutes(1));
-        _inventoryTimerTask = PumpInventoryTimerAsync(_inventoryTimer, _lifetime.Token);
-        _heartbeatTimerTask = PumpTimerAsync(_heartbeatTimer, static () => new HeartbeatCommand(), _lifetime.Token);
+        _inventoryTimerTask = PumpInventoryTimerAsync(_inventoryTimer, _lifetimeToken);
+        _heartbeatTimerTask = PumpTimerAsync(_heartbeatTimer, static () => new HeartbeatCommand(), _lifetimeToken);
     }
 
     private async Task PumpInventoryTimerAsync(PeriodicTimer timer, CancellationToken cancellationToken)
@@ -1039,6 +1044,11 @@ public sealed class UsageCollector : IUsageCollector
         store.SetCollectorState(InventoryRunCountStateKey, checked(currentCount + 1).ToString(), NowEpochMs());
         if (_testHooks?.BeforeInventoryEnumerationAsync is { } inventoryHook)
             await AwaitWhileServingInteractiveAsync(inventoryHook(cancellationToken), cancellationToken).ConfigureAwait(false);
+        if (!_checkpointsRehydrated)
+        {
+            await RehydrateCheckpointsAsync(yields, cancellationToken).ConfigureAwait(false);
+            _checkpointsRehydrated = true;
+        }
         var inventory = await ListRolloutsAsync(yields, cancellationToken).ConfigureAwait(false);
         _latestInventoryPaths = inventory.Paths;
         _inventoryPathsEnumerated = inventory.Paths.Count;
@@ -1055,15 +1065,14 @@ public sealed class UsageCollector : IUsageCollector
             AddDiagnostic(_sessionIndexPath, "session-index-read-failed", error.Message, DiagnosticSeverity.Warning);
             inventorySucceeded = false;
         }
-        var present = inventory.Paths.ToDictionary(NormalizeKey, path => path, StringComparer.OrdinalIgnoreCase);
         var slice = new CooperativeSlice(_options, yields, YieldToMailboxAsync);
 
-        foreach (var source in _sourcesByPath.Values.ToArray())
+        foreach (var (key, source) in _sourcesByPath.ToArray())
         {
-            if (source.IsPresent && !present.ContainsKey(NormalizeKey(source.FilePath)))
+            if (source.IsPresent && !inventory.Stats.ContainsKey(key))
             {
                 MarkMissing(source.FilePath);
-                ClearSourceFailure(NormalizeKey(source.FilePath));
+                ClearSourceFailure(key);
                 changedFiles++;
             }
             await slice.ItemProcessedAsync(cancellationToken).ConfigureAwait(false);
@@ -1116,7 +1125,7 @@ public sealed class UsageCollector : IUsageCollector
                         .ThenByDescending(candidate => candidate.SizeBytes)
                         .ThenByDescending(candidate => candidate.ModifiedAtEpochMs)
                         .ThenBy(candidate => candidate.FilePath, PathComparer()).First();
-                revisionAttempted.Add(NormalizeKey(selected.FilePath));
+                revisionAttempted.Add(Path.GetFullPath(selected.FilePath));
                 changedFiles++;
                 var processed = await ProcessFileAsync(
                     selected.FilePath,
@@ -1133,24 +1142,24 @@ public sealed class UsageCollector : IUsageCollector
         }
 
         var sourcesWithUnknownModels = store.ListCanonicalSourcesWithUnknownModels()
-            .Select(NormalizeKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var discoveredPath in inventory.Paths)
+            .Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var key in inventory.Paths)
         {
-            var key = NormalizeKey(discoveredPath);
             if (revisionAttempted.Contains(key))
             {
                 await slice.ItemProcessedAsync(cancellationToken).ConfigureAwait(false);
                 continue;
             }
-            var filePath = _sourcesByPath.TryGetValue(key, out var known) ? known.FilePath : discoveredPath;
+            var filePath = _sourcesByPath.TryGetValue(key, out var known) ? known.FilePath : key;
             try
             {
-                var stat = GetFileStat(filePath);
+                // Directory enumeration already returned these values. Actual reads still verify a stable snapshot.
+                var stat = inventory.Stats[key];
                 var watcherRecoveryRequiresVerification = _watcherState == WatcherMonitorState.AwaitingInventory
                     && _retryStates.ContainsKey(key);
                 var canonicalUnavailable = known?.RolloutId is { } rolloutId
                     && GetCanonical(rolloutId) is { } canonical
-                    && !present.ContainsKey(NormalizeKey(canonical));
+                    && !inventory.Stats.ContainsKey(canonical);
                 var canonicalNeedsCheckpoint = known?.CanonicalStatus == CanonicalStatus.Canonical
                     && !_runtimeByPath.ContainsKey(key);
                 var changed = known is null || !known.IsPresent || known.SizeBytes != stat.Size
@@ -1206,7 +1215,7 @@ public sealed class UsageCollector : IUsageCollector
             store.SetCollectorState(LastInventoryStateKey, _lastSuccessfulInventoryEpochMs.Value.ToString(), _lastSuccessfulInventoryEpochMs.Value);
             store.SetCollectorState(InventoryYieldCountStateKey, yields.Count.ToString(), _lastSuccessfulInventoryEpochMs.Value);
         }
-        var conflicts = store.CountSourceConflicts();
+        var conflicts = store.GetSourceCounts().Conflicts;
         CompleteWatcherRecoveryAfterInventory(inventoryFullyCovered, conflicts, watcherRecoveryGenerationAtInventoryStart);
         if (_watcherState == WatcherMonitorState.AwaitingInventory
             && Volatile.Read(ref _watcherErrorInbox) is null)
@@ -1229,7 +1238,7 @@ public sealed class UsageCollector : IUsageCollector
         InventoryYieldTracker yields,
         CancellationToken cancellationToken)
     {
-        var paths = new List<string>();
+        var stats = new Dictionary<string, SourceStat>(StringComparer.OrdinalIgnoreCase);
         var directories = new Queue<DirectoryInventoryWork>();
         foreach (var root in _observationRoots) directories.Enqueue(new DirectoryInventoryWork(root, root));
         var visitedLexicalDirectories = new HashSet<string>(PathComparer());
@@ -1286,9 +1295,9 @@ public sealed class UsageCollector : IUsageCollector
                     }
                     if ((entry.Attributes & FileAttributes.Directory) != 0)
                         directories.Enqueue(new DirectoryInventoryWork(entry.FullName, work.ScopeRoot));
-                    else if (entry.Name.StartsWith("rollout-", StringComparison.Ordinal)
+                    else if (entry is FileInfo file && entry.Name.StartsWith("rollout-", StringComparison.Ordinal)
                         && entry.Name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
-                        paths.Add(Path.GetFullPath(entry.FullName));
+                        stats.Add(file.FullName, new SourceStat(file.Length, new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds()));
                     await slice.ItemProcessedAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -1302,8 +1311,9 @@ public sealed class UsageCollector : IUsageCollector
                 succeeded = false;
             }
         }
-        paths.Sort(PathComparer());
-        return new InventoryResult(paths, succeeded);
+        var paths = stats.Keys.ToArray();
+        Array.Sort(paths, PathComparer());
+        return new InventoryResult(paths, stats, succeeded);
     }
 
     private async Task DrainWatcherPathsAsync(CancellationToken cancellationToken)
@@ -1328,14 +1338,15 @@ public sealed class UsageCollector : IUsageCollector
                 sessionIndexFailed = true;
             }
         }
-        while (_pendingPaths.Count > 0)
+        var hasRolloutPaths = _pendingPaths.Count > 0;
+        if (hasRolloutPaths)
         {
             var batch = _pendingPaths.Take(_options.WatcherBatchSize).ToArray();
             foreach (var (key, _) in batch) _pendingPaths.Remove(key);
-            foreach (var (_, observedPath) in batch)
+            foreach (var (key, observedPath) in batch)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var key = NormalizeKey(observedPath);
+                if (!IsResolvedObservedRollout(observedPath)) continue;
                 var path = _sourcesByPath.TryGetValue(key, out var known) ? known.FilePath : observedPath;
                 try
                 {
@@ -1382,14 +1393,15 @@ public sealed class UsageCollector : IUsageCollector
                     rolloutPathsSucceeded = false;
                 }
             }
-            if (_pendingPaths.Count > 0) await YieldToMailboxAsync(cancellationToken).ConfigureAwait(false);
+            if (_pendingPaths.Count > 0) QueueWatcherDrain();
         }
         _changedFilesLastSync = processed;
-        if (_watcherState == WatcherMonitorState.AwaitingInventory && rolloutPathsSucceeded && !sessionIndexFailed
+        if (_pendingPaths.Count == 0 && _watcherState == WatcherMonitorState.AwaitingInventory
+            && rolloutPathsSucceeded && !sessionIndexFailed
             && _retryStates.Count == 0
             && !_commands.Writer.TryWrite(new InitialInventoryCommand()))
             throw new ObjectDisposedException(nameof(UsageCollector));
-        _phase = ResolvePostWatcherPhase(RequireStore().CountSourceConflicts());
+        _phase = ResolvePostWatcherPhase(RequireStore().GetSourceCounts().Conflicts);
         _message = (_phase, rolloutPathsSucceeded, sessionIndexFailed, processed) switch
         {
             (CollectorPhase.Retrying, _, _, _) => "Watcher is processing the latest change in the background",
@@ -1399,8 +1411,8 @@ public sealed class UsageCollector : IUsageCollector
             (_, true, false, 0) => "Watcher changes are current",
             _ => $"Processed {processed} watcher paths",
         };
-        var usageChanged = AdvanceUsageRevision();
-        if (processed > 0 || usageChanged || !rolloutPathsSucceeded || sessionIndexFailed || sessionIndexRecovered)
+        var usageChanged = AdvanceUsageRevision(isProgress: _pendingPaths.Count > 0);
+        if (hasRolloutPaths || usageChanged || sessionIndexFailed || sessionIndexRecovered)
             PublishStatus();
     }
 
@@ -1433,43 +1445,22 @@ public sealed class UsageCollector : IUsageCollector
                 && retry.ConsecutiveFailures <= _options.RetryAttempts);
     }
 
-    private void QueueWatcherPath(string filePath)
-    {
-        if (_stopping || !IsResolvedObservedRollout(filePath)) return;
-        var key = NormalizeKey(filePath);
-        if (_retryStates.TryGetValue(key, out var retryState))
-        {
-            ScheduleObservedRetry(Path.GetFullPath(filePath), retryState);
-            return;
-        }
-        _pendingPaths[key] = Path.GetFullPath(filePath);
-        ScheduleWatcherDrain();
-    }
-
     private bool AddPendingPath(string filePath)
     {
         if (!IsResolvedObservedRollout(filePath)) return false;
-        _pendingPaths[NormalizeKey(filePath)] = Path.GetFullPath(filePath);
+        var fullPath = Path.GetFullPath(filePath);
+        _pendingPaths[fullPath] = fullPath;
         return true;
     }
 
-    private void ScheduleWatcherDrain(bool immediate = false)
+    private void QueueWatcherDrain()
     {
-        if (_watcherDrain is not null)
-        {
-            if (!immediate) return;
-            _watcherDrain.Cancel();
-            _watcherDrain.Dispose();
-        }
-        _watcherDrain = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        var generation = ++_watcherDrainGeneration;
-        var delay = immediate ? TimeSpan.Zero : _options.WatcherBatchWindow;
-        _ = EnqueueAfterDelayAsync(new DrainWatcherCommand(generation), delay, _watcherDrain.Token);
+        if (!_watcherDrainQueued) _watcherDrainQueued = _commands.Writer.TryWrite(new DrainWatcherCommand());
     }
 
     private void ScheduleRetry(string filePath)
     {
-        var key = NormalizeKey(filePath);
+        var key = Path.GetFullPath(filePath);
         if (!_retryStates.TryGetValue(key, out var state))
         {
             state = new RetryState();
@@ -1487,7 +1478,7 @@ public sealed class UsageCollector : IUsageCollector
 
     private void ScheduleObservedRetry(string filePath, RetryState state)
     {
-        if (state.Scheduled) return;
+        if (state.Scheduled || state.InFlight) return;
         var remaining = RemainingRetryDelay(state.NextAllowedRetryTimestamp);
         var minimumDelay = _options.ObservedSourceRetryMinimumDelay;
         var delay = remaining > minimumDelay ? remaining : minimumDelay;
@@ -1501,7 +1492,7 @@ public sealed class UsageCollector : IUsageCollector
         _ = EnqueueAfterDelayAsync(
             new RetryPathCommand(filePath, state.Generation),
             delay,
-            _lifetime.Token);
+            _lifetimeToken);
     }
 
     private void ScheduleSessionIndexRetry()
@@ -1515,7 +1506,7 @@ public sealed class UsageCollector : IUsageCollector
         _ = EnqueueAfterDelayAsync(
             new SessionIndexRetryCommand(generation),
             TimeSpan.FromMilliseconds(delayMs),
-            _lifetime.Token);
+            _lifetimeToken);
     }
 
     private long RetryDeadlineAfter(TimeSpan delay)
@@ -1560,7 +1551,7 @@ public sealed class UsageCollector : IUsageCollector
         if (!IsResolvedObservedRollout(filePath)) return new ProcessResult(false, true);
         try
         {
-            var key = NormalizeKey(filePath);
+            var key = Path.GetFullPath(filePath);
             _conflictsAttempted.Add(key);
             _unknownModelsAttempted.Add(key);
             var changed = context.Reason == ParseReason.ParserRevision || !_runtimeByPath.TryGetValue(key, out var runtime)
@@ -1626,7 +1617,7 @@ public sealed class UsageCollector : IUsageCollector
                 partialSource.ModifiedAtEpochMs, partialSource.ByteOffset, partialSource.PrefixHash,
                 partialSource.PrefixStatus, partialSource.CanonicalStatus, partialSource.IsPresent,
                 partialSource.LastScannedAtEpochMs, partialSource.LastError));
-            _runtimeByPath[NormalizeKey(filePath)] = runtime with
+            _runtimeByPath[Path.GetFullPath(filePath)] = runtime with
             {
                 State = result.State,
                 SourceIdentity = snapshot.SourceIdentity,
@@ -1654,11 +1645,12 @@ public sealed class UsageCollector : IUsageCollector
             source.FilePath, result.Metadata.RolloutId, source.SizeBytes, source.ModifiedAtEpochMs,
             source.ByteOffset, source.PrefixHash, source.PrefixStatus, source.CanonicalStatus,
             source.IsPresent, source.LastScannedAtEpochMs, source.LastError));
-        _runtimeByPath[NormalizeKey(filePath)] = new SourceRuntime(
+        _runtimeByPath[Path.GetFullPath(filePath)] = new SourceRuntime(
             result.Metadata.RolloutId, newOffset, hash, result.State, safeOpaqueSkipped,
             safeNullPaddingSkipped,
             snapshot.SourceIdentity, snapshot.Stat.ModifiedAtEpochMs);
-        return appended.Inserted > 0;
+        return appended.Inserted > 0
+            || (!metadata.IsRealtimeVoice && metadata.LastActivityEpochMs > runtime.State.Metadata.LastActivityEpochMs);
     }
 
     private async Task<AppendSnapshot> ReadStableAppendSnapshotAsync(
@@ -1695,7 +1687,7 @@ public sealed class UsageCollector : IUsageCollector
     {
         var store = RequireStore();
         var snapshot = await ReadStableFullSnapshotAsync(filePath, yields, cancellationToken).ConfigureAwait(false);
-        _sourcesByPath.TryGetValue(NormalizeKey(filePath), out var known);
+        _sourcesByPath.TryGetValue(Path.GetFullPath(filePath), out var known);
         var isKnownCanonical = known?.RolloutId is { } knownRollout
             && GetCanonical(knownRollout) is { } knownCanonical && PathsEqual(knownCanonical, filePath);
         if (snapshot is UnsafeSnapshot unsafeSnapshot)
@@ -1705,7 +1697,7 @@ public sealed class UsageCollector : IUsageCollector
                 throw new IOException("Canonical source safety classification changed between recovery snapshots.");
             if (isKnownCanonical)
             {
-                _recoverySnapshotsByPath[NormalizeKey(filePath)] = new RecoverySnapshotCacheEntry(null);
+                _recoverySnapshotsByPath[Path.GetFullPath(filePath)] = new RecoverySnapshotCacheEntry(null);
                 RecordCanonicalConflict(filePath, known!, confirmedUnsafe, "canonical-source-malformed", confirmedUnsafe.Message);
                 var recovery = await TryRecoverConflictedCanonicalAsync(
                     known!.RolloutId!, filePath, null, yields, cancellationToken).ConfigureAwait(false);
@@ -1745,7 +1737,7 @@ public sealed class UsageCollector : IUsageCollector
             var confirmed = await ConfirmStableSnapshotAsync(filePath, parsed, yields, cancellationToken).ConfigureAwait(false);
             if (confirmed is not ParsedSnapshot confirmedParsed || confirmedParsed.Result.Metadata.RolloutId != result.Metadata.RolloutId)
                 throw new IOException("Canonical source identity changed between recovery snapshots.");
-            _recoverySnapshotsByPath[NormalizeKey(filePath)] = new RecoverySnapshotCacheEntry(confirmedParsed);
+            _recoverySnapshotsByPath[Path.GetFullPath(filePath)] = new RecoverySnapshotCacheEntry(confirmedParsed);
             var message = $"Canonical source rollout changed from {previousRollout} to {result.Metadata.RolloutId}.";
             RecordCanonicalConflict(filePath, known, confirmedParsed, "canonical-source-rollout-changed", message);
             if (context.Reason == ParseReason.ParserRevision
@@ -1805,7 +1797,7 @@ public sealed class UsageCollector : IUsageCollector
         var isCurrentCanonical = canonicalPath is not null && PathsEqual(canonicalPath, filePath);
         var metadataMatches = SameMetadata(storedMetadata, metadata);
         var canonicalIsConflicted = canonicalPath is not null
-            && _sourcesByPath.TryGetValue(NormalizeKey(canonicalPath), out var conflictedCanonicalSource)
+            && _sourcesByPath.TryGetValue(Path.GetFullPath(canonicalPath), out var conflictedCanonicalSource)
             && conflictedCanonicalSource.CanonicalStatus == CanonicalStatus.Conflict;
         if (!isCurrentCanonical && canonicalIsConflicted)
         {
@@ -1830,14 +1822,14 @@ public sealed class UsageCollector : IUsageCollector
                 CanonicalStatus.Conflict, PrefixStatus.Diverged, "Candidate diverges from the canonical event prefix.");
             UpsertSource(source, result.Metadata.RolloutId);
             RecordConflict(filePath, "source-diverged", "Rollout source diverges from the canonical event prefix.", result.Metadata.RolloutId);
-            _runtimeByPath.Remove(NormalizeKey(filePath));
+            _runtimeByPath.Remove(Path.GetFullPath(filePath));
             return false;
         }
         if (relation == SignatureRelationship.Shorter)
         {
             UpsertSource(SourceFrom(filePath, parsed.Stat, result.StableByteLength, parsed.BoundaryHash,
                 CanonicalStatus.Candidate, PrefixStatus.Matches, null), result.Metadata.RolloutId);
-            _runtimeByPath.Remove(NormalizeKey(filePath));
+            _runtimeByPath.Remove(Path.GetFullPath(filePath));
             return false;
         }
 
@@ -1848,19 +1840,19 @@ public sealed class UsageCollector : IUsageCollector
             UpsertSource(SourceFrom(filePath, parsed.Stat, result.StableByteLength, parsed.BoundaryHash,
                 CanonicalStatus.Conflict, PrefixStatus.Diverged, message), result.Metadata.RolloutId);
             RecordConflict(filePath, "source-attribution-diverged", message, result.Metadata.RolloutId);
-            _runtimeByPath.Remove(NormalizeKey(filePath));
+            _runtimeByPath.Remove(Path.GetFullPath(filePath));
             return false;
         }
 
         var canonicalPresent = canonicalPath is not null
-            && _sourcesByPath.TryGetValue(NormalizeKey(canonicalPath), out var canonicalSource) && canonicalSource.IsPresent;
+            && _sourcesByPath.TryGetValue(Path.GetFullPath(canonicalPath), out var canonicalSource) && canonicalSource.IsPresent;
         var shouldPromote = relation == SignatureRelationship.Extension || canonicalPath is null || !canonicalPresent || isCurrentCanonical;
         var candidateSource = SourceFrom(filePath, parsed.Stat, result.StableByteLength, parsed.BoundaryHash,
             shouldPromote ? CanonicalStatus.Canonical : CanonicalStatus.Candidate, PrefixStatus.Matches, null);
         if (!shouldPromote)
         {
             UpsertSource(candidateSource, result.Metadata.RolloutId);
-            _runtimeByPath.Remove(NormalizeKey(filePath));
+            _runtimeByPath.Remove(Path.GetFullPath(filePath));
             return false;
         }
         var checkpoint = CreateCheckpoint(
@@ -2075,7 +2067,7 @@ public sealed class UsageCollector : IUsageCollector
             conflictPath,
             checkpoint));
         RememberPromotion(rolloutId, source);
-        var conflictKey = NormalizeKey(conflictPath);
+        var conflictKey = Path.GetFullPath(conflictPath);
         if (_sourcesByPath.TryGetValue(conflictKey, out var conflictSource)
             && string.Equals(conflictSource.RolloutId, rolloutId, StringComparison.Ordinal))
         {
@@ -2101,7 +2093,7 @@ public sealed class UsageCollector : IUsageCollector
         if (_fullRecoveryIndexBuilt) return;
         foreach (var filePath in _latestInventoryPaths)
         {
-            var key = NormalizeKey(filePath);
+            var key = Path.GetFullPath(filePath);
             if (_sourcesByPath.TryGetValue(key, out var knownSource) && knownSource.RolloutId is not null) continue;
             var parsed = await GetConfirmedRecoverySnapshotAsync(
                 filePath, null, yields, cancellationToken).ConfigureAwait(false);
@@ -2125,7 +2117,7 @@ public sealed class UsageCollector : IUsageCollector
         InventoryYieldTracker? yields,
         CancellationToken cancellationToken)
     {
-        _recoverySnapshotsByPath.Remove(NormalizeKey(filePath));
+        _recoverySnapshotsByPath.Remove(Path.GetFullPath(filePath));
         var parsed = await GetConfirmedRecoverySnapshotAsync(
             filePath, null, yields, cancellationToken).ConfigureAwait(false);
         if (parsed is null || !SameMetadata(metadata, parsed.Result.Metadata)) return null;
@@ -2143,7 +2135,7 @@ public sealed class UsageCollector : IUsageCollector
         InventoryYieldTracker? yields,
         CancellationToken cancellationToken)
     {
-        var key = NormalizeKey(filePath);
+        var key = Path.GetFullPath(filePath);
         if (_recoverySnapshotsByPath.TryGetValue(key, out var cached))
         {
             if (seed is null || (cached.Snapshot is not null
@@ -2261,7 +2253,6 @@ public sealed class UsageCollector : IUsageCollector
         InventoryYieldTracker? yields,
         CancellationToken cancellationToken)
     {
-        SessionIndexParseResult parsed;
         var isMissing = false;
         try
         {
@@ -2272,28 +2263,17 @@ public sealed class UsageCollector : IUsageCollector
             isMissing = true;
         }
 
-        if (isMissing)
-        {
-            parsed = new SessionIndexParseResult(new Dictionary<string, string>(StringComparer.Ordinal), 0);
-        }
-        else
-        {
-            if (!IsResolvedObservedSessionIndex())
-                throw new IOException("Session index resolves through a reparse point outside collector scope.");
-            var snapshot = await ReadStableSessionIndexSnapshotAsync(yields, cancellationToken).ConfigureAwait(false);
-            parsed = SessionIndexParser.Parse(snapshot);
-        }
+        if (!isMissing && !IsResolvedObservedSessionIndex())
+            throw new IOException("Session index resolves through a reparse point outside collector scope.");
+        var snapshot = isMissing
+            ? Array.Empty<byte>()
+            : await ReadStableSessionIndexSnapshotAsync(yields, cancellationToken).ConfigureAwait(false);
+        var hash = await CooperativeSha256Async(snapshot, yields, cancellationToken).ConfigureAwait(false);
+        if (_sessionIndexHash == hash) return false;
 
-        if (parsed.IsAuthoritative)
+        var parsed = SessionIndexParser.Parse(snapshot);
+        if (!parsed.IsAuthoritative)
         {
-            _sessionIndexTitles.Clear();
-            foreach (var (conversationId, title) in parsed.ThreadTitles)
-                _sessionIndexTitles.Add(conversationId, title);
-        }
-        else
-        {
-            foreach (var (conversationId, title) in parsed.ThreadTitles)
-                _sessionIndexTitles[conversationId] = title;
             AddDiagnostic(
                 _sessionIndexPath,
                 "session-index-invalid-records",
@@ -2301,10 +2281,16 @@ public sealed class UsageCollector : IUsageCollector
                 DiagnosticSeverity.Warning);
         }
 
-        return RequireStore().SynchronizeMainThreadTitles(
+        var changed = RequireStore().SynchronizeMainThreadTitles(
             parsed.ThreadTitles,
             parsed.IsAuthoritative,
             NowEpochMs());
+        if (parsed.IsAuthoritative) _sessionIndexTitles.Clear();
+        foreach (var (conversationId, title) in parsed.ThreadTitles)
+            _sessionIndexTitles[conversationId] = title;
+        _sessionIndexIsAuthoritative = parsed.IsAuthoritative;
+        _sessionIndexHash = hash;
+        return changed;
     }
 
     private async Task<byte[]> ReadStableSessionIndexSnapshotAsync(
@@ -2328,10 +2314,12 @@ public sealed class UsageCollector : IUsageCollector
     {
         if (metadata.ThreadType != ThreadType.Main || metadata.IsRealtimeVoice)
             return metadata;
-        var title = _sessionIndexTitles.TryGetValue(metadata.ConversationId, out var indexedTitle)
-            ? indexedTitle
-            : string.Empty;
-        return metadata with { ThreadTitle = title };
+        if (!_sessionIndexTitles.TryGetValue(metadata.ConversationId, out var title)
+            && !_sessionIndexIsAuthoritative
+            && RequireStore().GetRolloutMetadata(metadata.RolloutId) is { ThreadType: ThreadType.Main, IsRealtimeVoice: false } stored
+            && stored.ConversationId == metadata.ConversationId)
+            title = stored.ThreadTitle;
+        return metadata with { ThreadTitle = title ?? string.Empty };
     }
 
     private async Task<string> CooperativeSha256Async(
@@ -2401,7 +2389,7 @@ public sealed class UsageCollector : IUsageCollector
         var snapshot = await ReadStableFullSnapshotAsync(filePath, yields, cancellationToken).ConfigureAwait(false);
         if (snapshot is UnsafeSnapshot unsafeSnapshot) throw new InvalidDataException(unsafeSnapshot.Message);
         var parsed = (ParsedSnapshot)snapshot;
-        _sourcesByPath.TryGetValue(NormalizeKey(filePath), out var known);
+        _sourcesByPath.TryGetValue(Path.GetFullPath(filePath), out var known);
         var isConflictedPaginatedContinuation = known?.CanonicalStatus == CanonicalStatus.Conflict
             && parsed.Result.Metadata.IsPaginatedContinuation;
         if (known?.RolloutId is { } rolloutId && rolloutId != parsed.Result.Metadata.RolloutId
@@ -2459,7 +2447,7 @@ public sealed class UsageCollector : IUsageCollector
         string boundaryHash,
         SourceIdentity sourceIdentity,
         long observedModifiedAtEpochMs) =>
-        _runtimeByPath[NormalizeKey(filePath)] = new SourceRuntime(
+        _runtimeByPath[Path.GetFullPath(filePath)] = new SourceRuntime(
             result.Metadata.RolloutId,
             result.StableByteLength,
             boundaryHash,
@@ -2471,7 +2459,7 @@ public sealed class UsageCollector : IUsageCollector
 
     private void RememberSource(SourceFileInput source)
     {
-        var key = NormalizeKey(source.FilePath);
+        var key = Path.GetFullPath(source.FilePath);
         if (_sourcesByPath.TryGetValue(key, out var previous) && previous.RolloutId is { } previousRollout
             && previousRollout != source.RolloutId && _sourceKeysByRollout.TryGetValue(previousRollout, out var previousKeys))
         {
@@ -2496,7 +2484,7 @@ public sealed class UsageCollector : IUsageCollector
 
     private void MarkMissing(string filePath)
     {
-        var key = NormalizeKey(filePath);
+        var key = Path.GetFullPath(filePath);
         if (RequireStore().MarkSourceMissing(filePath, NowEpochMs()) && _sourcesByPath.TryGetValue(key, out var known))
             _sourcesByPath[key] = known with { IsPresent = false, LastScannedAtEpochMs = NowEpochMs() };
         _runtimeByPath.Remove(key);
@@ -2523,7 +2511,7 @@ public sealed class UsageCollector : IUsageCollector
             LastError = message,
         };
         RequireStore().UpsertSourceFile(ToInput(updated));
-        var key = NormalizeKey(filePath);
+        var key = Path.GetFullPath(filePath);
         _sourcesByPath[key] = updated;
         _partialSourceKeys.Remove(key);
         RecordConflict(filePath, code, message, known.RolloutId);
@@ -2537,7 +2525,7 @@ public sealed class UsageCollector : IUsageCollector
 
     private void RecordSourceFailure(string filePath, Exception error)
     {
-        var key = NormalizeKey(filePath);
+        var key = Path.GetFullPath(filePath);
         if (_sourcesByPath.TryGetValue(key, out var known))
         {
             var updated = known with
@@ -2595,63 +2583,6 @@ public sealed class UsageCollector : IUsageCollector
             new Dictionary<string, string> { ["phase"] = _phase.ToString().ToLowerInvariant() }));
     }
 
-    private void CompleteQuery(QueryCommand query)
-    {
-        try
-        {
-            EnsureStarted();
-            _testHooks?.BeforeQuery?.Invoke();
-            query.Completion.TrySetResult(RequireStore().QueryEvents(query.Query, query.CancellationToken));
-        }
-        catch (OperationCanceledException error) when (query.CancellationToken.IsCancellationRequested
-            && error.CancellationToken == query.CancellationToken)
-        {
-            query.Completion.TrySetCanceled(query.CancellationToken);
-        }
-        catch (Exception error)
-        {
-            query.Completion.TrySetException(error);
-        }
-    }
-
-    private void CompleteUsageBucketsQuery(QueryUsageBucketsCommand query)
-    {
-        try
-        {
-            query.CancellationToken.ThrowIfCancellationRequested();
-            EnsureStarted();
-            _testHooks?.BeforeQuery?.Invoke();
-            query.Completion.TrySetResult(RequireStore().QueryUsageBuckets(query.Query, query.CancellationToken));
-        }
-        catch (OperationCanceledException error) when (query.CancellationToken.IsCancellationRequested
-            && error.CancellationToken == query.CancellationToken)
-        {
-            query.Completion.TrySetCanceled(query.CancellationToken);
-        }
-        catch (Exception error)
-        {
-            query.Completion.TrySetException(error);
-        }
-    }
-
-    private void CompleteRecentMainThreadsQuery(QueryRecentMainThreadsCommand query)
-    {
-        try
-        {
-            EnsureStarted();
-            query.Completion.TrySetResult(RequireStore().QueryRecentMainThreads(query.MaximumCount, query.CancellationToken));
-        }
-        catch (OperationCanceledException error) when (query.CancellationToken.IsCancellationRequested
-            && error.CancellationToken == query.CancellationToken)
-        {
-            query.Completion.TrySetCanceled(query.CancellationToken);
-        }
-        catch (Exception error)
-        {
-            query.Completion.TrySetException(error);
-        }
-    }
-
     private async ValueTask AwaitWhileServingInteractiveAsync(
         ValueTask operation,
         CancellationToken cancellationToken)
@@ -2687,26 +2618,14 @@ public sealed class UsageCollector : IUsageCollector
                 case StatusCommand status:
                     status.Completion.TrySetResult(CreateStatus());
                     break;
-                case QueryCommand query when query.CancellationToken.IsCancellationRequested:
-                    query.Completion.TrySetCanceled(query.CancellationToken);
-                    break;
-                case QueryCommand query:
-                    CompleteQuery(query);
-                    break;
-                case QueryUsageBucketsCommand query:
-                    CompleteUsageBucketsQuery(query);
-                    break;
-                case QueryRecentMainThreadsCommand query when query.CancellationToken.IsCancellationRequested:
-                    query.Completion.TrySetCanceled(query.CancellationToken);
-                    break;
-                case QueryRecentMainThreadsCommand query:
-                    CompleteRecentMainThreadsQuery(query);
+                case LedgerQuery query:
+                    query.Execute(this);
                     break;
                 case HeartbeatCommand:
                     Heartbeat();
                     break;
-                case WatcherWakeCommand:
-                    DrainWatcherInbox();
+                case WatcherErrorCommand:
+                    HandleWatcherError();
                     break;
                 case TimerInventoryCommand:
                     Interlocked.Exchange(ref _timerInventoryQueued, 0);
@@ -2723,12 +2642,7 @@ public sealed class UsageCollector : IUsageCollector
         cancellationToken.ThrowIfCancellationRequested();
         ServiceInteractiveCommands();
         if (_phase == CollectorPhase.Syncing) PublishInventoryProgress("Reconciling local rollouts");
-        else if (_hasUnpublishedUsage
-            && Stopwatch.GetElapsedTime(_lastUsageRevisionPublishedTimestamp) >= ProgressPublishInterval)
-        {
-            AdvanceUsageRevision();
-            PublishStatus();
-        }
+        else if (AdvanceUsageRevision(isProgress: true)) PublishStatus();
         await Task.Yield();
         cancellationToken.ThrowIfCancellationRequested();
     }
@@ -2753,8 +2667,6 @@ public sealed class UsageCollector : IUsageCollector
     {
         if (_stopping) return;
         _stopping = true;
-        _watcherDrain?.Cancel();
-        _watcherDrain?.Dispose();
         StopWatchers();
         _inventoryTimer?.Dispose();
         _heartbeatTimer?.Dispose();
@@ -2781,8 +2693,8 @@ public sealed class UsageCollector : IUsageCollector
 
     private CollectorStatus CreateStatus()
     {
-        var store = _store;
-        var conflicts = store?.CountSourceConflicts() ?? 0;
+        var counts = _store?.GetSourceCounts() ?? default;
+        var conflicts = counts.Conflicts;
         var phase = conflicts > 0 && _phase is CollectorPhase.Watching or CollectorPhase.Partial or CollectorPhase.Retrying
             ? CollectorPhase.Degraded
             : _phase == CollectorPhase.Retrying && !HasScheduledRecoverableRetries()
@@ -2794,8 +2706,8 @@ public sealed class UsageCollector : IUsageCollector
             _runStartedEpochMs == 0 ? null : FromEpoch(_runStartedEpochMs),
             _lastSuccessfulInventoryEpochMs is { } inventory ? FromEpoch(inventory) : null,
             _lastHeartbeatEpochMs is { } heartbeat ? FromEpoch(heartbeat) : null,
-            store?.CountPresentSources() ?? 0,
-            store?.CountPresentRealtimeVoiceSessions() ?? 0,
+            counts.Present,
+            counts.Voice,
             _pendingPaths.Count + _watcherInbox.Count + _retryStates.Count,
             _changedFilesLastSync,
             conflicts,
@@ -2821,9 +2733,11 @@ public sealed class UsageCollector : IUsageCollector
         return usageChanged;
     }
 
-    private bool AdvanceUsageRevision()
+    private bool AdvanceUsageRevision(bool isProgress = false)
     {
         if (!_hasUnpublishedUsage) return false;
+        if (isProgress && Stopwatch.GetElapsedTime(_lastUsageRevisionPublishedTimestamp) < ProgressPublishInterval)
+            return false;
         _hasUnpublishedUsage = false;
         _usageRevision = checked(_usageRevision + 1);
         _lastUsageRevisionPublishedTimestamp = Stopwatch.GetTimestamp();
@@ -3073,12 +2987,6 @@ public sealed class UsageCollector : IUsageCollector
 
     private static DateTimeOffset FromEpoch(long epochMs) => DateTimeOffset.FromUnixTimeMilliseconds(epochMs);
 
-    private static string NormalizeKey(string filePath)
-    {
-        var path = Path.GetFullPath(filePath);
-        return OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
-    }
-
     private static bool PathsEqual(string left, string right) =>
         string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -3163,11 +3071,13 @@ public sealed class UsageCollector : IUsageCollector
 
     private sealed record WatcherWakeCommand : CollectorCommand;
 
+    private sealed record WatcherErrorCommand : CollectorCommand;
+
     private sealed record WatcherRecoveryCommand(int Generation) : CollectorCommand;
 
     private sealed record WatcherReconciliationCommand(int Generation) : CollectorCommand;
 
-    private sealed record DrainWatcherCommand(long Generation) : CollectorCommand;
+    private sealed record DrainWatcherCommand : CollectorCommand;
 
     private sealed record SessionIndexRetryCommand(long Generation) : CollectorCommand;
 
@@ -3182,27 +3092,34 @@ public sealed class UsageCollector : IUsageCollector
         public override void CancelCompletion() => Completion.TrySetCanceled();
     }
 
-    private sealed record QueryCommand(
-        UsageEventQuery Query,
-        TaskCompletionSource<IReadOnlyList<StoredUsageEvent>> Completion,
-        CancellationToken CancellationToken) : CollectorCommand
+    private abstract record LedgerQuery : CollectorCommand
     {
-        public override void CancelCompletion() => Completion.TrySetCanceled();
+        public abstract void Execute(UsageCollector owner);
     }
 
-    private sealed record QueryUsageBucketsCommand(
-        UsageScopeQuery Query,
-        TaskCompletionSource<IReadOnlyList<UsageBucket>> Completion,
-        CancellationToken CancellationToken) : CollectorCommand
+    private sealed record LedgerQuery<T>(
+        Func<UsageStore, T> Read,
+        TaskCompletionSource<T> Completion,
+        CancellationToken CancellationToken) : LedgerQuery
     {
-        public override void CancelCompletion() => Completion.TrySetCanceled();
-    }
+        public override void Execute(UsageCollector owner)
+        {
+            try
+            {
+                CancellationToken.ThrowIfCancellationRequested();
+                owner.EnsureStarted();
+                Completion.TrySetResult(owner.RequireStore().ReadInterruptibly(Read, CancellationToken));
+            }
+            catch (OperationCanceledException) when (CancellationToken.IsCancellationRequested)
+            {
+                Completion.TrySetCanceled(CancellationToken);
+            }
+            catch (Exception error)
+            {
+                Completion.TrySetException(error);
+            }
+        }
 
-    private sealed record QueryRecentMainThreadsCommand(
-        int MaximumCount,
-        TaskCompletionSource<IReadOnlyList<MainThreadOption>> Completion,
-        CancellationToken CancellationToken) : CollectorCommand
-    {
         public override void CancelCompletion() => Completion.TrySetCanceled();
     }
 
@@ -3226,12 +3143,6 @@ public sealed class UsageCollector : IUsageCollector
         public static ReverseTokenReconciliationResult Failure(string reason) => new(false, reason, 0);
     }
 
-    private readonly record struct ReverseLineBoundaryResult(
-        long LineStart,
-        long PreviousLineEnd,
-        long BytesRead,
-        bool BudgetExceeded);
-
     private enum ReverseLineDisposition
     {
         NonToken,
@@ -3239,7 +3150,7 @@ public sealed class UsageCollector : IUsageCollector
         Malformed,
     }
 
-    private sealed record ReverseLineParseResult(ReverseLineDisposition Disposition, ReverseTokenRecord? Token);
+    private readonly record struct ReverseLineParseResult(ReverseLineDisposition Disposition, ReverseTokenRecord? Token);
 
     private sealed record ReverseTokenRecord(
         string CumulativeSnapshot,
@@ -3348,7 +3259,10 @@ public sealed class UsageCollector : IUsageCollector
         long ModifiedAtEpochMs,
         bool Viable);
 
-    private sealed record InventoryResult(IReadOnlyList<string> Paths, bool Succeeded);
+    private sealed record InventoryResult(
+        IReadOnlyList<string> Paths,
+        IReadOnlyDictionary<string, SourceStat> Stats,
+        bool Succeeded);
 
     private sealed record DirectoryInventoryWork(string DirectoryPath, string ScopeRoot);
 

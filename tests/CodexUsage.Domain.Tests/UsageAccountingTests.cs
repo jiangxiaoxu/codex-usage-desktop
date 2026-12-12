@@ -14,45 +14,65 @@ public sealed class UsageAccountingTests
     private static readonly FilterSpec Filter = new(
         DateTimeOffset.Parse("2026-07-15T00:00:00.000Z"), DateTimeOffset.Parse("2026-07-16T00:00:00.000Z"), null, null);
 
-    [Fact]
-    public void FastPricingMultipliesAllComponentsAfterLongContextPricing()
+    public static TheoryData<string, decimal, decimal, decimal, decimal, decimal?> ModelPrices => new()
     {
-        var fastEvent = Event with { ServiceTier = ServiceTier.Fast };
-        var cost = UsageAccounting.CostFor(fastEvent);
-
-        Assert.Equal(5m, cost.UncachedInput);
-        Assert.Equal(2m, cost.CachedInput);
-        Assert.Equal(7.875m, cost.ReasoningOutput);
-        Assert.Equal(3.375m, cost.OtherOutput);
-        Assert.Equal(18.25m, cost.Total);
-        Assert.Equal(4.4m, cost.BaselineTotal);
-        Assert.Equal(2.9m, cost.LongContextPremium);
-        Assert.Equal(10.95m, cost.FastModePremium);
-        Assert.Equal(7.3m / 4.4m, cost.LongContextCostMultiplier);
-        Assert.Equal(2.5m, cost.FastModeCostMultiplier);
-        Assert.Equal(cost.Total, cost.BaselineTotal + cost.LongContextPremium + cost.FastModePremium);
-        Assert.Equal(1_100_000, UsageAccounting.Summarize([fastEvent]).CanonicalTotalTokens);
-    }
+        { "gpt-6.3-astra", 8m, 0.4m, 40m, 2m, null },
+        { "gpt-6.2-astra", 8m, 0.4m, 40m, 2m, 6m },
+        { "gpt-6.2-sol", 2m, 0.1m, 10m, 2m, 6m },
+        { "gpt-6.1-sol", 2m, 0.1m, 10m, 2.5m, 8m },
+        { "gpt-6.1-terra", 1m, 0.05m, 5m, 2.5m, null },
+        { "gpt-6-astra", 10m, 1m, 50m, 2.5m, 8m },
+        { "gpt-6-sol", 2m, 0.2m, 10m, 2.5m, null },
+        { "gpt-6-luna", 0.1m, 0.01m, 0.5m, 2.5m, null },
+        { "gpt-5.6", 5m, 0.5m, 30m, 2.5m, null },
+        { "gpt-5.6-sol", 5m, 0.5m, 30m, 2.5m, null },
+        { "gpt-5.6-terra", 2m, 0.2m, 12m, 2.5m, null },
+        { "gpt-5.6-luna", 0.2m, 0.02m, 1.2m, 2.5m, null },
+        { "gpt-5.5", 5m, 0.5m, 30m, 2.5m, null },
+        { "gpt-5.4", 2.5m, 0.25m, 15m, 2.5m, null },
+        { "gpt-5.4-mini", 0.75m, 0.075m, 4.5m, 2.5m, null },
+        { "gpt-5.4-nano", 0.2m, 0.02m, 1.25m, 2.5m, null },
+    };
 
     [Theory]
-    [InlineData(272_000, 4, 0, 6, 10)]
-    [InlineData(272_001, 4.000005, 2.500005, 9.750015, 16.250025)]
-    public void FastPricingPreservesTheLongContextBoundary(
-        long inputTokens, decimal baseline, decimal longPremium, decimal fastPremium, decimal total)
+    [MemberData(nameof(ModelPrices))]
+    public void PricingUsesOnlyModelAndSpeedAcrossContextLengths(
+        string model, decimal inputRate, decimal cachedRate, decimal outputRate, decimal fast, decimal? ultrafast)
     {
-        var cost = UsageAccounting.CostFor(Event with
+        foreach (var input in new[] { 100_000, 271_999, 272_000, 272_001, 1_000_000 })
         {
-            InputTokens = inputTokens,
-            CachedInputTokens = 80_000,
-            ServiceTier = ServiceTier.Fast,
-        });
+            var usage = Event with { Model = model, InputTokens = input, CachedInputTokens = 80_000 };
+            var uncached = (input - 80_000) * inputRate / 1_000_000m;
+            var cached = 0.08m * cachedRate;
+            var baseline = uncached + cached + 0.1m * outputRate;
+            foreach (var (tier, multiplier) in new (ServiceTier, decimal?)[]
+            {
+                (ServiceTier.Standard, 1m),
+                (ServiceTier.Unknown, 1m),
+                (ServiceTier.Fast, fast),
+                (ServiceTier.Ultrafast, ultrafast),
+            })
+            {
+                var entry = usage with { ServiceTier = tier };
+                var cost = UsageAccounting.CostFor(entry);
+                if (multiplier is not { } factor)
+                {
+                    Assert.Equal(CostBreakdown.UnpricedZero, cost);
+                    Assert.Equal(input + usage.OutputTokens, UsageAccounting.Summarize([entry]).UnpricedTokens);
+                    continue;
+                }
 
-        Assert.Equal(baseline, cost.BaselineTotal);
-        Assert.Equal(longPremium, cost.LongContextPremium);
-        Assert.Equal(fastPremium, cost.FastModePremium);
-        Assert.Equal(total, cost.Total);
-        Assert.Equal((baseline + longPremium) / baseline, cost.LongContextCostMultiplier);
-        Assert.Equal(2.5m, cost.FastModeCostMultiplier);
+                Assert.True(cost.Priced);
+                Assert.Equal(uncached * factor, cost.UncachedInput);
+                Assert.Equal(cached * factor, cost.CachedInput);
+                Assert.Equal(0.07m * outputRate * factor, cost.ReasoningOutput);
+                Assert.Equal(0.03m * outputRate * factor, cost.OtherOutput);
+                Assert.Equal(baseline, cost.BaselineTotal);
+                Assert.Equal(baseline * factor, cost.Total);
+                Assert.Equal(baseline * (factor - 1m), cost.FastModePremium);
+                Assert.Equal(factor, cost.FastModeCostMultiplier);
+            }
+        }
     }
 
     [Fact]
@@ -75,297 +95,33 @@ public sealed class UsageAccountingTests
         Assert.Equal(2_200_000, summary.UnknownServiceTierTokens);
         Assert.Equal(2_200_000, summary.UnpricedTokens);
         Assert.Equal(13.16m, summary.Cost.BaselineTotal);
-        Assert.Equal(5.8m, summary.Cost.LongContextPremium);
         Assert.Equal(6.54m, summary.Cost.FastModePremium);
-        Assert.Equal(25.5m, summary.Cost.Total);
-        Assert.Equal(18.96m / 13.16m, summary.Cost.LongContextCostMultiplier);
-        Assert.Equal(25.5m / 18.96m, summary.Cost.FastModeCostMultiplier);
-        Assert.InRange(summary.Cost.FastModeCostMultiplier!.Value, 1m, 2.5m);
+        Assert.Equal(19.7m, summary.Cost.Total);
+        Assert.Equal(19.7m / 13.16m, summary.Cost.FastModeCostMultiplier);
         Assert.Equal(CostBreakdown.UnpricedZero, UsageAccounting.CostFor(Event with { Model = "o3", ServiceTier = ServiceTier.Fast }));
         Assert.Equal(UsageAccounting.CostFor(Event), UsageAccounting.CostFor(Event with { ServiceTier = ServiceTier.Unknown }));
     }
 
     [Fact]
-    public void LongContextPricingAppliesToTheFullRequestWithoutDoubleChargingReasoning()
-    {
-        var cost = UsageAccounting.CostFor(Event);
-        Assert.Equal(2m, cost.UncachedInput);
-        Assert.Equal(0.8m, cost.CachedInput);
-        Assert.Equal(3.15m, cost.ReasoningOutput);
-        Assert.Equal(1.35m, cost.OtherOutput);
-        Assert.Equal(7.3m, cost.Total);
-        Assert.Equal(4.4m, cost.BaselineTotal);
-        Assert.Equal(2.9m, cost.LongContextPremium);
-        Assert.Equal(73m / 44m, cost.ActualToBaselineMultiplier);
-        Assert.Equal(73m / 44m, cost.LongContextCostMultiplier);
-        Assert.Equal(1m, cost.FastModeCostMultiplier);
-        Assert.Equal(1_100_000, UsageAccounting.Summarize([Event]).CanonicalTotalTokens);
-
-        Assert.Equal(5m, UsageAccounting.CostFor(Event with { Model = "gpt-5.4", CachedInputTokens = 0 }).UncachedInput);
-        Assert.Equal(cost, UsageAccounting.CostFor(Event with { Model = "gpt-5.6" }));
-    }
-
-    [Theory]
-    [InlineData("gpt-5.4-mini", 1.2)]
-    [InlineData("gpt-5.4-nano", 0.325)]
-    public void LongContextPricingDoesNotApplyToModelsWithoutLongContextRates(string model, decimal expectedTotal)
-    {
-        var cost = UsageAccounting.CostFor(Event with { Model = model, CachedInputTokens = 0 });
-
-        Assert.Equal(expectedTotal, cost.Total);
-        Assert.Equal(cost.Total, cost.BaselineTotal);
-        Assert.Equal(0m, cost.LongContextPremium);
-        Assert.Equal(1m, cost.ActualToBaselineMultiplier);
-    }
-
-    [Fact]
-    public void LongContextPricingStartsOnlyAboveTheInputThreshold()
-    {
-        var atThreshold = UsageAccounting.CostFor(Event with
-        {
-            Model = "gpt-5.5",
-            InputTokens = UsageAccounting.LongContextInputTokenThreshold,
-            CachedInputTokens = 0,
-        });
-        var aboveThreshold = UsageAccounting.CostFor(Event with
-        {
-            Model = "gpt-5.5",
-            InputTokens = UsageAccounting.LongContextInputTokenThreshold + 1,
-            CachedInputTokens = 0,
-        });
-
-        Assert.Equal(4.36m, atThreshold.Total);
-        Assert.Equal(atThreshold.Total, atThreshold.BaselineTotal);
-        Assert.Equal(0m, atThreshold.LongContextPremium);
-        Assert.Equal(1m, atThreshold.ActualToBaselineMultiplier);
-        Assert.Equal(2.72001m, aboveThreshold.UncachedInput);
-        Assert.Equal(3.15m, aboveThreshold.ReasoningOutput);
-        Assert.Equal(1.35m, aboveThreshold.OtherOutput);
-        Assert.Equal(7.22001m, aboveThreshold.Total);
-        Assert.Equal(4.360005m, aboveThreshold.BaselineTotal);
-        Assert.Equal(2.860005m, aboveThreshold.LongContextPremium);
-        Assert.Equal(aboveThreshold.Total / aboveThreshold.BaselineTotal, aboveThreshold.ActualToBaselineMultiplier);
-    }
-
-    [Fact]
-    public void TerraAndLunaUseLongContextRatesForAllPricedUsage()
-    {
-        var terra = UsageAccounting.CostFor(Event with { Model = "gpt-5.6-terra" });
-        Assert.Equal(0.8m, terra.UncachedInput);
-        Assert.Equal(0.32m, terra.CachedInput);
-        Assert.Equal(1.26m, terra.ReasoningOutput);
-        Assert.Equal(0.54m, terra.OtherOutput);
-        Assert.Equal(2.92m, terra.Total);
-        Assert.Equal(1.76m, terra.BaselineTotal);
-        Assert.Equal(1.16m, terra.LongContextPremium);
-
-        var luna = UsageAccounting.CostFor(Event with { Model = "gpt-5.6-luna" });
-        Assert.Equal(0.08m, luna.UncachedInput);
-        Assert.Equal(0.032m, luna.CachedInput);
-        Assert.Equal(0.126m, luna.ReasoningOutput);
-        Assert.Equal(0.054m, luna.OtherOutput);
-        Assert.Equal(0.292m, luna.Total);
-        Assert.Equal(0.176m, luna.BaselineTotal);
-        Assert.Equal(0.116m, luna.LongContextPremium);
-
-        Assert.Equal(1.088004m, UsageAccounting.CostFor(Event with
-        {
-            Model = "gpt-5.6-terra",
-            InputTokens = 272_001,
-            CachedInputTokens = 0,
-        }).UncachedInput);
-        Assert.Equal(0.1088004m, UsageAccounting.CostFor(Event with
-        {
-            Model = "gpt-5.6-luna",
-            InputTokens = 272_001,
-            CachedInputTokens = 0,
-        }).UncachedInput);
-    }
-
-    [Fact]
-    public void AstraUsesOfficialRatesAndLongContextMultipliers()
-    {
-        var shortContext = UsageAccounting.CostFor(Event with
-        {
-            Model = "gpt-6-astra",
-            InputTokens = 272_000,
-            CachedInputTokens = 0,
-        });
-        var longContext = UsageAccounting.CostFor(Event with { Model = "gpt-6-astra" });
-
-        Assert.Equal(2.72m, shortContext.UncachedInput);
-        Assert.Equal(3.5m, shortContext.ReasoningOutput);
-        Assert.Equal(1.5m, shortContext.OtherOutput);
-        Assert.Equal(7.72m, shortContext.Total);
-        Assert.Equal(shortContext.Total, shortContext.BaselineTotal);
-        Assert.Equal(4m, longContext.UncachedInput);
-        Assert.Equal(1.6m, longContext.CachedInput);
-        Assert.Equal(5.25m, longContext.ReasoningOutput);
-        Assert.Equal(2.25m, longContext.OtherOutput);
-        Assert.Equal(13.1m, longContext.Total);
-        Assert.Equal(7.8m, longContext.BaselineTotal);
-        Assert.Equal(5.3m, longContext.LongContextPremium);
-    }
-
-    [Fact]
-    public void ModelsWithLongContextPricingUseTheirStandardRatesAndThreshold()
-    {
-        foreach (var (model, inputRate, cachedRate, outputRate) in new[]
-        {
-            ("gpt-6.1-terra", 1m, 0.05m, 5m),
-            ("gpt-6-sol", 2m, 0.2m, 10m),
-            ("gpt-6-luna", 0.1m, 0.01m, 0.5m),
-        })
-        {
-            var atThreshold = UsageAccounting.CostFor(Event with
-            {
-                Model = model,
-                InputTokens = 272_000,
-                CachedInputTokens = 0,
-            });
-            var aboveThreshold = UsageAccounting.CostFor(Event with
-            {
-                Model = model,
-                InputTokens = 272_001,
-                CachedInputTokens = 0,
-            });
-            var longContext = UsageAccounting.CostFor(Event with { Model = model });
-
-            Assert.Equal(272_000m * inputRate / 1_000_000m, atThreshold.UncachedInput);
-            Assert.Equal(outputRate * 70_000m / 1_000_000m, atThreshold.ReasoningOutput);
-            Assert.Equal(outputRate * 30_000m / 1_000_000m, atThreshold.OtherOutput);
-            Assert.Equal(atThreshold.Total, atThreshold.BaselineTotal);
-            Assert.Equal(0m, atThreshold.LongContextPremium);
-
-            Assert.Equal(272_001m * inputRate * 2m / 1_000_000m, aboveThreshold.UncachedInput);
-            Assert.Equal(outputRate * 70_000m * 1.5m / 1_000_000m, aboveThreshold.ReasoningOutput);
-            Assert.Equal(outputRate * 30_000m * 1.5m / 1_000_000m, aboveThreshold.OtherOutput);
-            Assert.True(aboveThreshold.LongContextPremium > 0m);
-
-            Assert.Equal(200_000m * inputRate * 2m / 1_000_000m, longContext.UncachedInput);
-            Assert.Equal(800_000m * cachedRate * 2m / 1_000_000m, longContext.CachedInput);
-            Assert.Equal(outputRate * 70_000m * 1.5m / 1_000_000m, longContext.ReasoningOutput);
-            Assert.Equal(outputRate * 30_000m * 1.5m / 1_000_000m, longContext.OtherOutput);
-            Assert.Equal(longContext.UncachedInput + longContext.CachedInput + longContext.ReasoningOutput + longContext.OtherOutput, longContext.Total);
-            Assert.Equal(longContext.Total - longContext.BaselineTotal, longContext.LongContextPremium);
-        }
-    }
-
-    [Theory]
-    [InlineData("gpt-6.2-astra", 8, 0.4, 40)]
-    [InlineData("gpt-6.2-sol", 2, 0.1, 10)]
-    public void Gpt62UsesFlatContextPricingAndFixedSpeedMultipliers(
-        string model, decimal inputRate, decimal cachedRate, decimal outputRate)
-    {
-        var usage = Event with { Model = model, TimestampUtc = new DateTimeOffset(2026, 11, 18, 0, 0, 0, TimeSpan.Zero) };
-        var baseline = 0.2m * inputRate + 0.8m * cachedRate + 0.1m * outputRate;
-        foreach (var (tier, multiplier) in new[]
-        {
-            (ServiceTier.Standard, 1m),
-            (ServiceTier.Fast, 2m),
-            (ServiceTier.Ultrafast, 6m),
-        })
-        {
-            var cost = UsageAccounting.CostFor(usage with { ServiceTier = tier });
-
-            Assert.True(cost.Priced);
-            Assert.Equal(0.2m * inputRate * multiplier, cost.UncachedInput);
-            Assert.Equal(0.8m * cachedRate * multiplier, cost.CachedInput);
-            Assert.Equal(0.07m * outputRate * multiplier, cost.ReasoningOutput);
-            Assert.Equal(0.03m * outputRate * multiplier, cost.OtherOutput);
-            Assert.Equal(0m, cost.LongContextPremium);
-            Assert.Equal(1m, cost.LongContextCostMultiplier);
-            Assert.Equal(baseline * multiplier, cost.Total);
-            Assert.Equal(baseline * (multiplier - 1), cost.FastModePremium);
-        }
-    }
-
-    [Fact]
-    public void Terra61FastStacksWithLongContextAndUltrafastRemainsUnpriced()
-    {
-        var usage = Event with { Model = "gpt-6.1-terra", ServiceTier = ServiceTier.Fast };
-        var cost = UsageAccounting.CostFor(usage);
-
-        Assert.True(cost.Priced);
-        Assert.Equal(1m, cost.UncachedInput);
-        Assert.Equal(0.2m, cost.CachedInput);
-        Assert.Equal(1.3125m, cost.ReasoningOutput);
-        Assert.Equal(0.5625m, cost.OtherOutput);
-        Assert.Equal(3.075m, cost.Total);
-        Assert.Equal(0.74m, cost.BaselineTotal);
-        Assert.Equal(0.49m, cost.LongContextPremium);
-        Assert.Equal(1.845m, cost.FastModePremium);
-        Assert.Equal(2.5m, cost.FastModeCostMultiplier);
-        Assert.Equal(CostBreakdown.UnpricedZero, UsageAccounting.CostFor(usage with { ServiceTier = ServiceTier.Ultrafast }));
-    }
-
-    [Theory]
-    [InlineData(271_999, ServiceTier.Standard, 0.383998, 0.008, 0.7, 0.3, 1.391998)]
-    [InlineData(272_000, ServiceTier.Standard, 0.384, 0.008, 0.7, 0.3, 1.392)]
-    [InlineData(272_001, ServiceTier.Standard, 0.384002, 0.008, 0.7, 0.3, 1.392002)]
-    [InlineData(1_000_000, ServiceTier.Standard, 1.84, 0.008, 0.7, 0.3, 2.848)]
-    [InlineData(1_000_000, ServiceTier.Fast, 4.6, 0.02, 1.75, 0.75, 7.12)]
-    [InlineData(272_000, ServiceTier.Ultrafast, 3.072, 0.064, 5.6, 2.4, 11.136)]
-    [InlineData(272_001, ServiceTier.Ultrafast, 3.072016, 0.064, 5.6, 2.4, 11.136016)]
-    [InlineData(1_000_000, ServiceTier.Ultrafast, 14.72, 0.064, 5.6, 2.4, 22.784)]
-    public void Sol61UsesFlatContextPricingAndPreservesFastPricing(
-        long inputTokens, ServiceTier serviceTier, decimal uncached, decimal cached,
-        decimal reasoning, decimal otherOutput, decimal total)
-    {
-        var cost = UsageAccounting.CostFor(Event with
-        {
-            Model = "gpt-6.1-sol",
-            InputTokens = inputTokens,
-            CachedInputTokens = 80_000,
-            ServiceTier = serviceTier,
-        });
-
-        Assert.True(cost.Priced);
-        Assert.Equal(uncached, cost.UncachedInput);
-        Assert.Equal(cached, cost.CachedInput);
-        Assert.Equal(reasoning, cost.ReasoningOutput);
-        Assert.Equal(otherOutput, cost.OtherOutput);
-        Assert.Equal(total, cost.Total);
-        Assert.Equal(0m, cost.LongContextPremium);
-        Assert.Equal(1m, cost.LongContextCostMultiplier);
-        Assert.Equal(total - cost.BaselineTotal, cost.FastModePremium);
-        Assert.Equal(serviceTier switch { ServiceTier.Fast => 2.5m, ServiceTier.Ultrafast => 8m, _ => 1m }, cost.FastModeCostMultiplier);
-    }
-
-    [Fact]
-    public void UltrafastAstraStacksWithLongContextAndMixedTiersKeepSeparatePremiums()
+    public void MixedTiersChargeSpeedPremiumsOnlyForSupportedModels()
     {
         var astra = Event with { Model = "gpt-6-astra", ServiceTier = ServiceTier.Ultrafast };
-        var cost = UsageAccounting.CostFor(astra);
-        Assert.Equal(32m, cost.UncachedInput);
-        Assert.Equal(12.8m, cost.CachedInput);
-        Assert.Equal(42m, cost.ReasoningOutput);
-        Assert.Equal(18m, cost.OtherOutput);
-        Assert.Equal(104.8m, cost.Total);
-        Assert.Equal(7.8m, cost.BaselineTotal);
-        Assert.Equal(5.3m, cost.LongContextPremium);
-        Assert.Equal(91.7m, cost.FastModePremium);
-        Assert.Equal(8m, cost.FastModeCostMultiplier);
-
         var summary = UsageAccounting.Summarize([astra, Event with { ServiceTier = ServiceTier.Fast }, Event,
             Event with { ServiceTier = ServiceTier.Ultrafast }]);
-        Assert.Equal(130.35m, summary.Cost.Total);
+
+        Assert.Equal(77.8m, summary.Cost.Total);
         Assert.Equal(1_100_000, summary.UnpricedTokens);
         Assert.Equal(3, summary.FastCalls);
         Assert.Equal(3_300_000, summary.FastTokens);
-        Assert.Equal(102.65m, summary.Cost.FastModePremium);
-        Assert.Equal(130.35m / 27.7m, summary.Cost.FastModeCostMultiplier);
-        Assert.Equal(CostBreakdown.UnpricedZero, UsageAccounting.CostFor(Event with { ServiceTier = ServiceTier.Ultrafast }));
+        Assert.Equal(16.6m, summary.Cost.BaselineTotal);
+        Assert.Equal(61.2m, summary.Cost.FastModePremium);
+        Assert.Equal(77.8m / 16.6m, summary.Cost.FastModeCostMultiplier);
     }
 
     [Fact]
     public void SummaryAggregatesMixedRequestsWithoutPricingOthersOrUnknownAttribution()
     {
-        var shortRequest = Event with
-        {
-            InputTokens = UsageAccounting.LongContextInputTokenThreshold,
-            CachedInputTokens = 0,
-        };
+        var shortRequest = Event with { InputTokens = 272_000, CachedInputTokens = 0 };
         var mixed = UsageAccounting.Summarize(
         [
             Event,
@@ -380,15 +136,11 @@ public sealed class UsageAccountingTests
         ]);
 
         Assert.Equal(8.76m, mixed.Cost.BaselineTotal);
-        Assert.Equal(11.66m, mixed.Cost.Total);
-        Assert.Equal(2.9m, mixed.Cost.LongContextPremium);
-        Assert.Equal(mixed.Cost.Total / mixed.Cost.BaselineTotal, mixed.Cost.ActualToBaselineMultiplier);
+        Assert.Equal(8.76m, mixed.Cost.Total);
+        Assert.Equal(1m, mixed.Cost.FastModeCostMultiplier);
         Assert.Equal(2_200_000, mixed.UnpricedTokens);
         Assert.Equal(0m, zeroBaseline.Cost.BaselineTotal);
         Assert.Equal(0m, zeroBaseline.Cost.Total);
-        Assert.Equal(0m, zeroBaseline.Cost.LongContextPremium);
-        Assert.Null(zeroBaseline.Cost.ActualToBaselineMultiplier);
-        Assert.Null(zeroBaseline.Cost.LongContextCostMultiplier);
         Assert.Null(zeroBaseline.Cost.FastModeCostMultiplier);
         Assert.Equal(2_200_000, zeroBaseline.UnpricedTokens);
     }
@@ -406,43 +158,104 @@ public sealed class UsageAccountingTests
     [InlineData("gpt-6.1-sol-preview", "gpt-6.1-sol-preview")]
     [InlineData("gpt-6.1-terra", "gpt-6.1-terra")]
     [InlineData("gpt-6.1-terra-preview", "gpt-6.1-terra-preview")]
-    [InlineData("gpt-6.1-terracotta", "Others")]
-    [InlineData("gpt-6.1-solstice", "Others")]
-    [InlineData("gpt-6.1-astra", "Others")]
-    [InlineData("GPT-6.1-sol", "Others")]
     [InlineData("gpt-6.2-astra", "gpt-6.2-astra")]
     [InlineData("gpt-6.2-sol", "gpt-6.2-sol")]
     [InlineData("gpt-6.2-astra-preview", "gpt-6.2-astra-preview")]
-    [InlineData("gpt-6.2-luna", "Others")]
-    [InlineData("codex-auto-review", "Others")]
+    [InlineData("gpt-6.3-astra", "gpt-6.3-astra")]
+    [InlineData("gpt-reserve", "gpt-reserve")]
+    [InlineData("gpt-7.1-new", "gpt-7.1-new")]
+    [InlineData("gpt-", "Others")]
+    [InlineData("gpt-6.3-astra\n", "Others")]
+    [InlineData("gpt-6/sol", "Others")]
+    [InlineData("GPT-6.1-sol", "Others")]
     [InlineData("codex-auto-review-preview", "Others")]
     [InlineData("unknown", "Unknown attribution")]
     [InlineData("Unknown", "Others")]
-    [InlineData("gpt-5.60-preview", "Others")]
     [InlineData("GPT-5.6-sol", "Others")]
-    public void ModelCategoryMatchesExactCaseSensitiveFamilyRules(string model, string expected) =>
+    public void ModelCategorySeparatesGptIdsAndPreservesUnknownAttribution(string model, string expected) =>
         Assert.Equal(expected, UsageAccounting.ModelCategory(model));
 
+    [Theory]
+    [InlineData("gpt-6.1-terracotta")]
+    [InlineData("gpt-6.1-solstice")]
+    [InlineData("gpt-6.1-astra")]
+    [InlineData("gpt-5.60-preview")]
+    [InlineData("gpt-6.3-astra-2026-12-12")]
+    [InlineData("gpt-6.2-sol-preview")]
+    [InlineData("gpt-6.2-luna")]
+    [InlineData("gpt-reserve")]
+    [InlineData("gpt-7.1-new")]
+    public void UnlistedGptIdsCanBeFilteredWithoutGuessingTheirPrice(string model)
+    {
+        var unlisted = Event with { Model = model, ServiceTier = ServiceTier.Fast };
+        var result = UsageAccounting.Query(
+            [Event, unlisted, Event with { Model = "unknown" }, Event with { Model = "o3" }],
+            ScanDiagnostics.Empty, Filter with { Models = [model] });
+
+        Assert.Equal(CostBreakdown.UnpricedZero, UsageAccounting.CostFor(unlisted));
+        Assert.Equal(model, Assert.Single(result.ByModel).Model);
+        Assert.Equal(1, result.Summary.Calls);
+        Assert.Equal(1_100_000, result.Summary.UnpricedTokens);
+        Assert.Equal(0, result.Summary.Cost.Total);
+        Assert.Equal(4, result.Facets.Models.Length);
+    }
+
     [Fact]
-    public void OthersAutoReviewUnknownAndUnsupportedVariantsAreUnpriced()
+    public void OthersUnknownAndUnsupportedVariantsAreUnpriced()
     {
         var other = Event with { Model = "o3" };
-        var autoReview = Event with { Model = "codex-auto-review" };
         var unknown = Event with { Model = "unknown" };
         var variant = Event with { Model = "gpt-5.6-preview" };
         Assert.False(UsageAccounting.CostFor(other).Priced);
-        Assert.Equal(CostBreakdown.UnpricedZero, UsageAccounting.CostFor(autoReview));
+        Assert.Equal(CostBreakdown.UnpricedZero, UsageAccounting.CostFor(Event with { Model = "codex-auto-review-preview" }));
         Assert.False(UsageAccounting.CostFor(unknown).Priced);
         Assert.False(UsageAccounting.CostFor(variant).Priced);
         Assert.Equal(3_300_000, UsageAccounting.Summarize([other, unknown, variant]).UnpricedTokens);
-        Assert.Equal(1_100_000, UsageAccounting.Summarize([autoReview]).CanonicalTotalTokens);
-        Assert.Equal(1_100_000, UsageAccounting.Summarize([autoReview]).UnpricedTokens);
 
         Assert.False(UsageAccounting.CostFor(Event with { Model = "gpt-6-astra-preview" }).Priced);
         Assert.False(UsageAccounting.CostFor(Event with { Model = "gpt-6-sol-preview" }).Priced);
         Assert.False(UsageAccounting.CostFor(Event with { Model = "gpt-6.1-sol-preview" }).Priced);
         Assert.False(UsageAccounting.CostFor(Event with { Model = "gpt-6.1-terra-preview" }).Priced);
         Assert.False(UsageAccounting.CostFor(Event with { Model = "gpt-6.2-astra-preview" }).Priced);
+    }
+
+    [Theory]
+    [InlineData("codex-auto-review", ThreadType.Subagent, "unknown")]
+    [InlineData("codex-auto-review", ThreadType.Main, "main")]
+    [InlineData("gpt-6.2-astra", ThreadType.GuardianReview, "guardian")]
+    [InlineData("gpt-6.3-astra", ThreadType.Subagent, "guardian")]
+    [InlineData("unknown", ThreadType.GuardianReview, "unknown")]
+    public void ApprovalAndGuardianAreExcludedBeforeAccountingAndFacetsAtEverySpeed(string model, ThreadType threadType, string role)
+    {
+        var events = Enum.GetValues<ServiceTier>()
+            .Select(tier => Event with { Model = model, ThreadType = threadType, AgentRole = role, ServiceTier = tier })
+            .ToArray();
+        Assert.All(events, item => Assert.Equal(CostBreakdown.PricedZero, UsageAccounting.CostFor(item)));
+        var empty = UsageAccounting.Summarize([]);
+        Assert.Equal(empty, UsageAccounting.Summarize(events));
+        var query = UsageAccounting.Query(events, ScanDiagnostics.Empty, Filter);
+        Assert.Equal(empty, query.Summary);
+        Assert.Empty(query.ByModel);
+        Assert.Empty(query.ByRole);
+        Assert.Empty(query.Facets.Models);
+        Assert.Empty(query.Facets.Subjects);
+    }
+
+    [Fact]
+    public void GuardianUsageDoesNotChangeThePriceOfRegularReviewsOnTheSameModel()
+    {
+        var reviewer = Event with { Model = "gpt-6.2-sol", ThreadType = ThreadType.Subagent, AgentRole = "reviewer" };
+        var guardian = reviewer with { RolloutId = "guardian", AgentRole = "guardian", ServiceTier = ServiceTier.Ultrafast };
+        var result = UsageAccounting.Query([reviewer, guardian], ScanDiagnostics.Empty, Filter);
+        var expected = UsageAccounting.CostFor(reviewer);
+        Assert.True(expected.Total > 0);
+        Assert.Equal(expected, result.Summary.Cost);
+        Assert.Equal(1_100_000, result.Summary.CanonicalTotalTokens);
+        Assert.Equal(0, result.Summary.UnpricedTokens);
+        Assert.Equal(expected, Assert.Single(result.ByModel).Summary.Cost);
+        Assert.Equal(expected.Total, Assert.Single(result.Facets.Models).TotalCost);
+        Assert.Equal("reviewer", Assert.Single(result.Facets.Subjects).Subject.AgentRole);
+        Assert.Equal("reviewer", Assert.Single(result.ByRole).AgentRole);
     }
 
     [Fact]
@@ -509,11 +322,12 @@ public sealed class UsageAccountingTests
             Event with { RolloutId = "outside", TimestampUtc = Filter.EndUtc, Model = "gpt-5.4" },
         };
         var result = UsageAccounting.Query(events, ScanDiagnostics.Empty, Filter with { Models = [selectedModel] });
-        Assert.Equal(selectedModel, Assert.Single(result.ByModel).Key[0]);
+        Assert.Equal(selectedModel, Assert.Single(result.ByModel).Model);
         Assert.Equal(3, result.Facets.Models.Length);
         Assert.DoesNotContain(result.Facets.Models, value => value.Model == "gpt-5.4");
         Assert.Contains(result.Facets.Models, value =>
-            value.Model == "Others" && value.CanonicalTotalTokens == 2_200_000 && value.TotalCost == 0);
+            value.Model == "Others" && value.CanonicalTotalTokens == 1_100_000 && value.TotalCost == 0);
+        Assert.DoesNotContain(result.Facets.Models, value => value.Model == "codex-auto-review");
         Assert.Contains(result.Facets.Models, value => value.Model == "Unknown attribution");
 
         var othersOnly = UsageAccounting.Query(
@@ -521,14 +335,17 @@ public sealed class UsageAccountingTests
             ScanDiagnostics.Empty,
             Filter with { Models = ["Others"] });
         Assert.Single(othersOnly.ByModel);
-        Assert.Equal("Others", othersOnly.ByModel[0].Key[0]);
-        Assert.Equal(2_200_000, othersOnly.Summary.CanonicalTotalTokens);
+        Assert.Equal("Others", othersOnly.ByModel[0].Model);
+        Assert.Equal(1_100_000, othersOnly.Summary.CanonicalTotalTokens);
         Assert.Equal(0, othersOnly.Summary.Cost.Total);
-        Assert.Equal(2_200_000, othersOnly.Summary.UnpricedTokens);
+        Assert.Equal(1_100_000, othersOnly.Summary.UnpricedTokens);
+        var approvals = UsageAccounting.Query(events, ScanDiagnostics.Empty, Filter with { Models = ["codex-auto-review"] });
+        Assert.Empty(approvals.ByModel);
+        Assert.Equal(UsageAccounting.Summarize([]), approvals.Summary);
     }
 
     [Fact]
-    public void GroupedQueryPreservesPerCallPricingFacetsAndFilteredThreadCounts()
+    public void GroupedQueryCombinesContextLengthsAndPreservesPricingFacetsAndFilteredThreadCounts()
     {
         var shortFast = Event with
         {
@@ -557,14 +374,13 @@ public sealed class UsageAccountingTests
         };
         UsageBucket[] buckets =
         [
-            new("conversation", ThreadType.Main, "main", "gpt-5.6-sol", ServiceTier.Fast, false, 2, 544_000, 160_000, 200_000, 140_000),
-            new("conversation", ThreadType.Main, "main", "gpt-5.6-sol", ServiceTier.Fast, true, 1, 272_001, 80_000, 100_000, 70_000),
-            new("conversation", ThreadType.Main, "main-copy", "gpt-5.6-sol", ServiceTier.Standard, true, 1, 272_001, 80_000, 100_000, 70_000),
-            new("child", ThreadType.Subagent, "worker", "gpt-5.6-sol", ServiceTier.Unknown, true, 2, 2_000_000, 1_600_000, 200_000, 140_000),
-            new("child", ThreadType.Subagent, "worker", "gpt-5.6-sol", ServiceTier.Ultrafast, true, 1, 1_000_000, 800_000, 100_000, 70_000),
-            new("other-child", ThreadType.Subagent, "worker", "o3", ServiceTier.Standard, true, 1, 1_000_000, 800_000, 100_000, 70_000),
-            new("other-child", ThreadType.Subagent, "worker", "codex-auto-review", ServiceTier.Standard, true, 1, 1_000_000, 800_000, 100_000, 70_000),
-            new("explorer", ThreadType.Subagent, "explorer", "unknown", ServiceTier.Standard, true, 1, 1_000_000, 800_000, 100_000, 70_000),
+            new("gpt-5.6-sol", ServiceTier.Fast, 3, 816_001, 240_000, 300_000, 210_000, ThreadType.Main, "main", "conversation"),
+            new("gpt-5.6-sol", ServiceTier.Standard, 1, 272_001, 80_000, 100_000, 70_000, ThreadType.Main, "main-copy", "conversation"),
+            new("gpt-5.6-sol", ServiceTier.Unknown, 2, 2_000_000, 1_600_000, 200_000, 140_000, ThreadType.Subagent, "worker", "child"),
+            UsageBucket.FromEvent(unsupportedTier),
+            UsageBucket.FromEvent(otherModel),
+            UsageBucket.FromEvent(otherModelVariant),
+            UsageBucket.FromEvent(unknownModel),
         ];
         var diagnostics = new ScanDiagnostics(4, 3, 2, 1, 0);
         var selectedModel = Filter with { Models = ["gpt-5.6-sol"] };
@@ -576,7 +392,7 @@ public sealed class UsageAccountingTests
             var grouped = UsageAccounting.QueryBuckets(buckets, diagnostics, filter.Models, filter.Subjects);
 
             Assert.Equal(raw.Summary, grouped.Summary);
-            Assert.Equal(raw.ByModel.Select(row => (row.Key[0], row.Summary)), grouped.ByModel.Select(row => (row.Key[0], row.Summary)));
+            Assert.Equal(raw.ByModel.AsEnumerable(), grouped.ByModel.AsEnumerable());
             Assert.Equal(raw.ByRole.AsEnumerable(), grouped.ByRole.AsEnumerable());
             Assert.Equal(raw.Facets.Models.AsEnumerable(), grouped.Facets.Models.AsEnumerable());
             Assert.Equal(raw.Facets.Subjects.AsEnumerable(), grouped.Facets.Subjects.AsEnumerable());
@@ -587,13 +403,14 @@ public sealed class UsageAccountingTests
         var root = Assert.Single(selected.ByRole, row => row.ThreadType == ThreadType.Main);
         Assert.Equal(1, root.ThreadCount);
         Assert.Equal(4, root.Summary.Calls);
-        Assert.Equal(42.750035m, root.Summary.Cost.Total);
+        Assert.Equal(34.0000175m, root.Summary.Cost.Total);
         var worker = Assert.Single(selected.ByRole, row => row.AgentRole == "worker");
         Assert.Equal(1, worker.ThreadCount);
         Assert.Equal(4, selected.Summary.FastCalls);
         Assert.Equal(2, selected.Summary.UnknownServiceTierCalls);
         Assert.Equal(1_100_000, selected.Summary.UnpricedTokens);
-        Assert.Contains(selected.Facets.Models, facet => facet.Model == "Others" && facet.CanonicalTotalTokens == 2_200_000);
+        Assert.Contains(selected.Facets.Models, facet => facet.Model == "Others" && facet.CanonicalTotalTokens == 1_100_000);
+        Assert.DoesNotContain(selected.Facets.Models, facet => facet.Model == "codex-auto-review");
         Assert.Contains(selected.Facets.Models, facet => facet.Model == "Unknown attribution");
         Assert.Contains(selected.Facets.Subjects, facet => facet.Subject.AgentRole == "explorer");
     }
@@ -601,8 +418,7 @@ public sealed class UsageAccountingTests
     [Fact]
     public void GroupedQueryChecksCallCountsAndTokenTotalsForOverflow()
     {
-        var bucket = new UsageBucket("thread", ThreadType.Main, "root", "unknown", ServiceTier.Unknown, true,
-            int.MaxValue, 0, 0, 0, 0);
+        var bucket = new UsageBucket("unknown", ServiceTier.Unknown, int.MaxValue, 0, 0, 0, 0, ThreadType.Main, "root", "thread");
 
         Assert.Throws<OverflowException>(() => UsageAccounting.QueryBuckets(
             [bucket, bucket with { Calls = 1 }], ScanDiagnostics.Empty, null, null));

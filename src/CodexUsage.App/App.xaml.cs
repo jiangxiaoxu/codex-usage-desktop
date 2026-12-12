@@ -41,8 +41,6 @@ public partial class App : Microsoft.UI.Xaml.Application, IAsyncDisposable
         StartupDiagnostics.Write("App.OnLaunched entered");
         _window = new MainWindow(_paths, BeginExit, enableAutomaticUpdateChecks: !_isSmokeTest);
         StartupDiagnostics.Write("MainWindow constructed");
-        _window.BeginInitialize();
-        StartupDiagnostics.Write("MainWindow initialization started");
         _singleInstance.AttachActivationHandler(OnRedirectedActivation);
 
         if (!_isStartupLaunch || _isSmokeTest)
@@ -51,6 +49,9 @@ public partial class App : Microsoft.UI.Xaml.Application, IAsyncDisposable
             _window.ShowFromTray();
             StartupDiagnostics.Write("MainWindow shown");
         }
+
+        _window.BeginInitialize();
+        StartupDiagnostics.Write("MainWindow initialization started");
 
         if (_isSmokeTest)
         {

@@ -2,7 +2,7 @@
 
 ## Token accounting units
 
-One stored usage event comes from one accepted `token_count` record. The parser uses `last_token_usage`, not the cumulative total, so the event fields are incremental usage for the record.
+Each accepted `token_count` record produces one usage event. The parser reads the incremental counts from `last_token_usage`.
 
 | Metric | Definition |
 | --- | --- |
@@ -14,21 +14,30 @@ One stored usage event comes from one accepted `token_count` record. The parser 
 | Other output | `output_tokens - reasoning_output_tokens` |
 | Canonical total tokens | `input_tokens + output_tokens` |
 
-`reasoning_output_tokens` is not an additional output bucket. It partitions `output_tokens`; the dashboard never adds it a second time to canonical total tokens or total output cost. Likewise, cached input is part of input, not extra input.
+Each input and output token counts once. Cached input is part of input, and reasoning output is part of output.
 
-The parser rejects events where cached input exceeds input or reasoning output exceeds output. It also skips only adjacent complete cumulative snapshots and zero-breakdown snapshots. Consequently, totals are estimates from the usable local rollout records, not a billing invoice.
+The parser rejects events where cached input exceeds input or reasoning output exceeds output. It excludes adjacent duplicate complete cumulative snapshots, zero-breakdown snapshots and replayed usage inherited by forked agents. Totals reflect the usable local rollout records.
+
+## Usage and cost exclusions
+
+The app excludes events with model `codex-auto-review`, thread type `guardian_review` or role `guardian`, including historical records with any of these identifiers. It also excludes dedicated context compaction and memory consolidation sessions identified by [session metadata](architecture.md#parser-and-accounting).
+
+Excluded events contribute no calls, tokens, speed statistics, cost or `UnpricedTokens`. They supply no filter options or detail rows. Ordinary reviewer activity and valid usage before and after a `compacted` marker remain in scope. The original rollout files stay untouched.
+
+The parser identifies dedicated maintenance sessions when it first reads a new source. Historical queries use only the identifiers already in the ledger. The upgrade does not infer missing source data, backfill the ledger or rescan older files for these markers.
 
 ## Model categories
 
-The supported families are `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6`, `gpt-5.5` and `gpt-5.4`. The table shows Standard API rates by exact model ID, in USD per 1M tokens.
+The table lists fixed Standard API rates in USD per 1M tokens. Pricing requires an exact, case-sensitive source model ID.
 
 | Source model | Uncached input | Cached input | Output |
 | --- | ---: | ---: | ---: |
+| `gpt-6.3-astra` | 8 | 0.40 | 40 |
 | `gpt-6.2-astra` | 8 | 0.40 | 40 |
 | `gpt-6.2-sol` | 2 | 0.10 | 10 |
-| `gpt-6-astra` | 10 | 1 | 50 |
 | `gpt-6.1-sol` | 2 | 0.1 | 10 |
 | `gpt-6.1-terra` | 1 | 0.05 | 5 |
+| `gpt-6-astra` | 10 | 1 | 50 |
 | `gpt-6-sol` | 2 | 0.2 | 10 |
 | `gpt-6-luna` | 0.1 | 0.01 | 0.5 |
 | `gpt-5.6` | 5 | 0.5 | 30 |
@@ -40,15 +49,15 @@ The supported families are `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6
 | `gpt-5.4-mini` | 0.75 | 0.075 | 4.5 |
 | `gpt-5.4-nano` | 0.2 | 0.02 | 1.25 |
 
-The `gpt-5.6` alias is priced as GPT-5.6 Sol. Models outside the supported families, including `codex-auto-review`, are grouped as `Others`. The source model value `unknown` is grouped as `Unknown attribution`. Both categories include their tokens in `unpricedTokens`. A source model within a supported family keeps its own category and is unpriced if it has no exact rate in the table.
+The `gpt-5.6` alias uses the GPT-5.6 Sol rate. After the exclusions above, the dashboard lists each well-formed GPT ID separately, including `gpt-reserve` and new variants. After `gpt-`, IDs contain lowercase ASCII letters or digits in groups separated by a single `.` or `-`. An unlisted ID never inherits a similar model's price. The exact value `unknown` appears under `Unknown attribution`. All remaining IDs appear under `Others`.
 
-GPT-6.2 base rates come from the official model pages. [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra), [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol).
+Unpriced events count toward token totals and `UnpricedTokens`. Their cost is excluded from both baseline and adjusted totals. The dashboard shows the unpriced token count for the current selection and each affected model row. Queries apply the current rate table to original IDs stored in the ledger. Updating rates or recognizing new model IDs does not require reparsing historical files.
 
-The GPT-5.6 base rates come from OpenAI's 2026-07-30 price-performance announcement. The application uses the configured base rates for historical and current events.
+Standard rates for [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra) and [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) follow the official model pages. GPT-5.6 retains the Standard rates from OpenAI's 2026-07-30 price-performance announcement. The app does not automatically adopt promotions or later price changes.
 
 ## Cost calculation
 
-For a priced event, the base-rate calculation is:
+For events subject to pricing, the four components of the baseline cost use Standard rates.
 
 ```text
 baselineUncachedInput = (input - cachedInput) * inputRate / 1,000,000
@@ -58,26 +67,33 @@ baselineOtherOutput   = (output - reasoningOutput) * outputRate / 1,000,000
 baselineTotal         = sum of the four baseline components
 ```
 
-For models covered by the long-context rule below, `input_tokens > 272_000` applies long-context rates to the full event. Uncached and cached input components each use `2x`, and reasoning and other output components each use `1.5x`. At or below `272_000`, these context multipliers are `1x`.
+The app currently omits long-context surcharges for every model, including historical usage. Each priced event uses the same rates at every input length. One speed multiplier applies to all four baseline components.
 
-The speed multiplier applies to all four context-adjusted components. Fast uses `2x` for GPT-6.2 Astra and Sol and the application's `2.5x` estimate for earlier priced models. The application estimates GPT-6.2 Ultrafast at `6x` for all event dates. GPT-6 Astra and GPT-6.1 Sol Ultrafast use `8x`. An Ultrafast event with any other model remains unpriced.
+| Observed tier | Model | Speed multiplier |
+| --- | --- | ---: |
+| Standard or Unknown | All listed IDs | 1x |
+| Fast | `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol` | 2x |
+| Fast | All other listed IDs | 2.5x |
+| Ultrafast | `gpt-6.2-astra`, `gpt-6.2-sol` | 6x |
+| Ultrafast | `gpt-6-astra`, `gpt-6.1-sol` | 8x |
+| Ultrafast | All other IDs, including `gpt-6.3-astra` | Unpriced |
 
-`longContextPremium` is the context-adjusted total minus `baselineTotal`, before applying Fast. `fastModePremium` is the final total minus the context-adjusted total. Thus `actualTotal = baselineTotal + longContextPremium + fastModePremium`. The UI's four actual-cost components already contain both adjustments; the premiums are overlapping analytical aggregates and must not be added as extra composition buckets. `actualToBaselineMultiplier` is `actualTotal / baselineTotal` when the baseline is positive. Across mixed events it is a cost-weighted multiplier, not an average of event multipliers. The dashboard shows no multiplier for a zero baseline.
+For each priced event, `actualTotal = baselineTotal * speedMultiplier`. The four displayed components already include any Fast or Ultrafast premium. The premium equals `actualTotal - baselineTotal`.
 
-The dashboard summary, model table and role table show the long-context and speed multipliers. Let `contextAdjustedTotal = baselineTotal + longContextPremium`. The long-context multiplier is `contextAdjustedTotal / baselineTotal`. The speed multiplier is `actualTotal / contextAdjustedTotal`, and covers Fast and Ultrafast. Each is absent when its denominator is zero. Their product corresponds to the combined actual-to-baseline multiplier, and each displayed value reflects the cost-weighted effect over the selected events. Model and role rows also show their share of estimated total cost. Reasoning and other output use the same output rate. Queries recalculate estimates for stored events using the configured rules.
+The dashboard reports `sum(actualTotal) / sum(baselineTotal)` as `加速费用倍率` in the summary and `速度费用倍率` in the model and role tables. The ratio is cost-weighted and is absent when the baseline total is zero.
 
 ## Observed service tier
 
-The parser reads `event_msg.thread_settings_applied.thread_settings.service_tier` for the snapshot's owning thread. It maps `priority` and `fast` to Fast, `ultrafast` to Ultrafast, and `default` and `standard` to Standard. Missing, null, malformed or unrecognized values are Unknown and clear any previous explicit speed setting for future turns. For attribution, each turn retains the observed setting captured at its start. Later snapshots apply to subsequent turns. This matches the main thread's turn configuration behavior. Subagents can inherit a changed root setting between steps without a new child snapshot, so their actual tier cannot always be recovered. Copied ancestor settings do not establish the child thread's mode.
+The parser reads `event_msg.thread_settings_applied.thread_settings.service_tier` for the snapshot's owning thread. `priority` and `fast` map to Fast, `ultrafast` to Ultrafast, and `default` and `standard` to Standard. Missing, null, malformed or unrecognized values are Unknown and clear any previous speed setting for future turns. Each turn retains the observed setting captured at its start. Later snapshots apply to subsequent turns. This matches the main thread's turn configuration behavior. Subagents can inherit a changed root setting between steps without a new child snapshot, so their actual tier cannot always be recovered. Copied ancestor settings do not establish the child thread's mode.
 
-These snapshots record selected settings, not the tier confirmed by each response. Rollout token records do not contain the actual response tier. Unknown events retain the existing Standard and long-context estimate without a Fast surcharge. Raw token counts are never multiplied. The ledger and summary retain Fast calls, canonical Fast tokens, unknown-mode coverage and Fast premium; the UI shows the long-context and Fast expense multipliers separately. Parser revision changes reparse readable historical sources and replace their stored events, without duplicating usage. Missing historical settings cannot be recovered from the current Codex configuration.
+Snapshots only record the selected setting. Rollout token records do not contain the tier confirmed by the response. Unknown tiers incur no speed surcharge. `FastCalls` and `FastTokens` include both Fast and Ultrafast events, even on unpriced models. Multipliers never affect raw token counts. Missing historical settings cannot be recovered from the current Codex configuration.
 
-## Codex subscription context policy
+## Scope of the estimate
 
-This application treats every observed rollout as Codex activity. The long-context rule applies to `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5` and `gpt-5.4`. The application uses the same base token rates at every input length for `gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-5.4-mini` and `gpt-5.4-nano`. For these models the displayed long-context multiplier is `1x` when the baseline cost is positive. The Codex rate card has no separate cache-write surcharge, so observed `cache_write_input_tokens` are not stored or added as another cost component. Tool-call charges, subscription charges, taxes, discounts and credits are also excluded.
+There is no separate charge for `cache_write_input_tokens`. The estimate excludes tool-call charges, subscription charges, taxes, discounts and credits. These calculations reflect the app's estimation policy and may differ from an API invoice or Plus/Pro subscription usage.
 
 ## Time, filters and percentages
 
-The WinUI view model converts Singapore local control values to UTC and queries the half-open range `[startUtc, endUtc)`. Model and subject facets are calculated over all events in that time range before the current model/subject selection, so one filter does not make the other filter's choices disappear. The main-thread filter accepts a complete session ID, uses an exact main `ConversationId` as its root, and includes every descendant-agent event.
+The WinUI view model converts Singapore local control values to UTC and queries the half-open range `[startUtc, endUtc)`. Model and subject facets are calculated over the selected time range and main-thread scope before the current model/subject selection, so one filter does not make the other filter's choices disappear. The main-thread filter accepts a complete UUIDv7 session ID, uses an exact main `ConversationId` as its root, and includes every descendant-agent event.
 
-Displayed USD values are formatted to one decimal place. A displayed price share is `group.cost.total / selected.summary.cost.total`; it is a cost share, not a token share. When the selected total cost is zero, a meaningful positive price share is not available.
+USD values are shown to one decimal place. A price share is `group.cost.total / selected.summary.cost.total`. A selection with zero total cost has no meaningful positive price share.

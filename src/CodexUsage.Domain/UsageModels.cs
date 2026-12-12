@@ -37,20 +37,25 @@ public sealed record UsageEvent(
     long ReasoningOutputTokens,
     ServiceTier ServiceTier);
 
-// A bucket shares the raw model, tier, and per-call long-context threshold outcome.
+// Every event in a bucket shares the raw model, service tier and thread attribution.
 // ThreadId is the conversation ID for main sessions and the rollout ID for other threads.
 public readonly record struct UsageBucket(
-    string ThreadId,
-    ThreadType ThreadType,
-    string AgentRole,
     string Model,
     ServiceTier ServiceTier,
-    bool IsLongContext,
     int Calls,
     long InputTokens,
     long CachedInputTokens,
     long OutputTokens,
-    long ReasoningOutputTokens);
+    long ReasoningOutputTokens,
+    ThreadType ThreadType,
+    string AgentRole,
+    string ThreadId)
+{
+    public static UsageBucket FromEvent(UsageEvent value) => new(
+        value.Model, value.ServiceTier, 1, value.InputTokens, value.CachedInputTokens,
+        value.OutputTokens, value.ReasoningOutputTokens, value.ThreadType, value.AgentRole,
+        value.ThreadType == ThreadType.Main ? value.ConversationId : value.RolloutId);
+}
 
 public sealed record ScanDiagnostics(
     int FilesScanned,
@@ -75,16 +80,13 @@ public sealed record CostBreakdown(
     decimal OtherOutput,
     decimal Total,
     decimal BaselineTotal,
-    decimal LongContextPremium,
     decimal FastModePremium,
     bool Priced)
 {
-    public decimal? ActualToBaselineMultiplier => BaselineTotal > 0 ? Total / BaselineTotal : null;
-    public decimal? LongContextCostMultiplier => BaselineTotal > 0 ? (BaselineTotal + LongContextPremium) / BaselineTotal : null;
-    public decimal? FastModeCostMultiplier => BaselineTotal + LongContextPremium > 0 ? Total / (BaselineTotal + LongContextPremium) : null;
+    public decimal? FastModeCostMultiplier => BaselineTotal > 0 ? Total / BaselineTotal : null;
 
-    public static CostBreakdown PricedZero { get; } = new(0, 0, 0, 0, 0, 0, 0, 0, true);
-    public static CostBreakdown UnpricedZero { get; } = new(0, 0, 0, 0, 0, 0, 0, 0, false);
+    public static CostBreakdown PricedZero { get; } = new(0, 0, 0, 0, 0, 0, 0, true);
+    public static CostBreakdown UnpricedZero { get; } = new(0, 0, 0, 0, 0, 0, 0, false);
 }
 
 public sealed record UsageSummary(
@@ -103,14 +105,14 @@ public sealed record UsageSummary(
     int UnknownServiceTierCalls,
     long UnknownServiceTierTokens);
 
-public sealed record GroupRow(ImmutableArray<string> Key, UsageSummary Summary);
+public sealed record ModelUsageSummary(string Model, UsageSummary Summary);
 public sealed record RoleUsageRow(ThreadType ThreadType, string AgentRole, int ThreadCount, UsageSummary Summary);
 public sealed record ModelFacetOption(string Model, long CanonicalTotalTokens, decimal TotalCost);
 public sealed record SubjectFacetOption(SubjectFilter Subject, long CanonicalTotalTokens, decimal TotalCost);
 public sealed record QueryFacets(ImmutableArray<ModelFacetOption> Models, ImmutableArray<SubjectFacetOption> Subjects);
 public sealed record QueryResult(
     UsageSummary Summary,
-    ImmutableArray<GroupRow> ByModel,
+    ImmutableArray<ModelUsageSummary> ByModel,
     ImmutableArray<RoleUsageRow> ByRole,
     QueryFacets Facets,
     ScanDiagnostics Diagnostics);

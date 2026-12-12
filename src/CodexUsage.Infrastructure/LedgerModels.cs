@@ -154,9 +154,9 @@ public sealed record RolloutCheckpointRecord(
     long TrailingPartialBytes,
     int SafeOpaqueOversizedRecords,
     int SafeNullPaddingRecords,
-    long LastVerifiedAtEpochMs);
-
-public sealed record RolloutEventCursor(long EventCount, long NextTokenEventOrdinal);
+    long LastVerifiedAtEpochMs,
+    long LedgerEventCount,
+    RolloutLedgerTail? LedgerTail);
 
 public sealed record RolloutLedgerTail(
     long TokenEventOrdinal,
@@ -200,8 +200,6 @@ public sealed record StoredUsageEvent(
     string EventSignature,
     ServiceTier ServiceTier);
 
-public readonly record struct UsageScopeQuery(long StartEpochMs, long EndEpochMs, string? MainThreadConversationId);
-
 public sealed record UsageEventQuery(
     long StartEpochMs,
     long EndEpochMs,
@@ -209,6 +207,8 @@ public sealed record UsageEventQuery(
     IReadOnlyList<string>? AgentRoles = null,
     IReadOnlyList<ThreadType>? ThreadTypes = null,
     string? MainThreadConversationId = null);
+
+public readonly record struct UsageWindow(long StartEpochMs, long EndEpochMs, string? MainThreadConversationId = null);
 
 public sealed record CollectorDiagnosticInput(
     string? RunId,

@@ -16,6 +16,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
 {
     private static readonly TimeSpan RangeDebounce = TimeSpan.FromMilliseconds(125);
     private static readonly TimeSpan OptionDebounce = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan DataRefreshDelay = TimeSpan.FromMilliseconds(350);
     private readonly IUsageDashboardService _service;
     private readonly IUiDispatcher _dispatcher;
     private readonly StartupRegistrationCoordinator _startupTask;
@@ -28,7 +29,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
     private readonly DashboardPresentationCollections _presentation = new();
     private readonly DashboardSnapshotApplicationLifecycle _snapshotApplicationLifecycle = new();
     private readonly TimeSpan _rangeDebounceDelay;
-    private readonly ITimer _filterQueryTimer;
+    private ITimer? _queryTimer;
     private readonly object _queryPumpLock = new();
     private CancellationTokenSource? _automaticUpdateCancellation;
     private Task? _automaticUpdateLoop;
@@ -36,6 +37,10 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
     private bool _isStartupAvailable;
     private bool _suppressStartupUpdate;
     private bool _initialized;
+    private bool _initialLoadPending = true;
+    private bool _selectingAll;
+    private ImmutableArray<string>? _selectedModels;
+    private ImmutableArray<SubjectFilter>? _selectedSubjects;
     private double _rangeHours = 12;
     private double _rangeScalePosition = DashboardTimeRangeScale.HoursToPosition(12);
     private DashboardCustomRange? _customRange;
@@ -57,8 +62,10 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
     private bool _isFilterRefreshing;
     private string? _filterRefreshError;
     private string _coverageText = "等待首次对账";
+    private string _unpricedUsageText = string.Empty;
     private string _collectorStatusText = "正在启动采集器";
-    private CollectorStatus? _notifiedCollectorStatus;
+    private CollectorStatus? _pendingStatus;
+    private CollectorStatus? _displayedStatus;
     private string _platformStatusText;
     private ReleaseUpdatePackage? _availableUpdate;
     private string? _downloadedUpdateInstallerPath;
@@ -74,7 +81,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
     private SnapshotQueryRequest? _activeSnapshotQuery;
     private PendingFilterQuery? _pendingFilterQuery;
     private bool _dataRefreshPending;
-    private bool _dashboardVisible = true;
+    private long? _dataRefreshQueuedAt;
+    private bool _dashboardVisible;
     private int _updateCheckInFlight;
     private int _disposed;
 
@@ -106,17 +114,11 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(rangeDebounce));
         }
-        _filterQueryTimer = _timeProvider.CreateTimer(
-            _ => QueueUi(StartQueryPump),
-            state: null,
-            Timeout.InfiniteTimeSpan,
-            Timeout.InfiniteTimeSpan);
         _platformStatusText = packageUpdate.IsAvailable
             ? "Release feed 可用"
             : UnconfiguredReleaseUpdateService.DiagnosticMessage;
         _service.StatusChanged += OnStatusChanged;
         _service.UsageChanged += OnUsageChanged;
-
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -276,26 +278,42 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         ? DashboardHeaderStatusTone.Accent
         : _filterRefreshError is not null ? DashboardHeaderStatusTone.Danger : _headerStatusTone);
     public string CoverageText { get => _coverageText; private set => SetProperty(ref _coverageText, value); }
+    public string UnpricedUsageText
+    {
+        get => _unpricedUsageText;
+        private set
+        {
+            if (SetProperty(ref _unpricedUsageText, value))
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasUnpricedUsage)));
+        }
+    }
+    public bool HasUnpricedUsage => UnpricedUsageText.Length != 0;
     public string CollectorStatusText { get => _collectorStatusText; private set => SetProperty(ref _collectorStatusText, value); }
     public string PlatformStatusText { get => _platformStatusText; private set => SetProperty(ref _platformStatusText, value); }
     public bool IsBusy => Volatile.Read(ref _busyCount) > 0;
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        var snapshotRequestGeneration = Volatile.Read(ref _snapshotRequestGeneration);
-        var request = CaptureQuerySelection().CreateRequest(_timeProvider.GetUtcNow());
         var startup = LoadStartupStateAsync(cancellationToken);
-        await ExecuteSnapshotAsync(
-            token => _service.StartAsync(request, token),
-            DashboardSnapshotApplyPurpose.InitialLoad,
-            snapshotRequestGeneration,
-            cancellationToken).ConfigureAwait(false);
-        await startup.ConfigureAwait(false);
-        lock (_queryPumpLock)
+        try
         {
-            _initialized = true;
+            await _service.StartAsync(cancellationToken);
+            lock (_queryPumpLock)
+            {
+                _initialized = true;
+            }
+            await StartQueryPumpAsync();
         }
-        QueueUi(StartQueryPump);
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            CollectorStatusText = $"采集失败: {error.Message}";
+            if (IsFilterRefreshing) SetFilterRefreshStatus(refreshing: false, CollectorStatusText);
+            throw;
+        }
+        finally
+        {
+            await startup;
+        }
     }
 
     public Task<ReleaseUpdateCheckResult?> CheckForUpdatesAsync(CancellationToken cancellationToken = default) =>
@@ -461,9 +479,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         ClearCustomRange();
         ApplyRangeTransition(DashboardTimeRangeTransition.FromProgrammaticHours(_rangeHours, 12));
         ClearMainThreadFilterCore();
-        SelectAllModels();
-        SelectAllAgents();
-        ScheduleFilterQuery();
+        SelectAllOptions(models: true, subjects: true);
     }
 
     public void ClearMainThreadFilter()
@@ -474,12 +490,35 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
 
     public void SelectAllModels()
     {
-        foreach (var option in ModelOptions) option.IsSelected = true;
+        if (_selectedModels is not null) SelectAllOptions(models: true, subjects: false);
     }
 
     public void SelectAllAgents()
     {
-        foreach (var option in AgentOptions) option.IsSelected = true;
+        if (_selectedSubjects is not null) SelectAllOptions(models: false, subjects: true);
+    }
+
+    private void SelectAllOptions(bool models, bool subjects)
+    {
+        _selectingAll = true;
+        try
+        {
+            if (models)
+            {
+                _selectedModels = null;
+                foreach (var option in ModelOptions) option.IsSelected = true;
+            }
+            if (subjects)
+            {
+                _selectedSubjects = null;
+                foreach (var option in AgentOptions) option.IsSelected = true;
+            }
+        }
+        finally
+        {
+            _selectingAll = false;
+        }
+        ScheduleFilterQuery();
     }
 
     public bool TryApplyCustomDateRange(
@@ -516,7 +555,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
             _pendingFilterQuery = null;
             _dataRefreshPending = false;
         }
-        _filterQueryTimer.Dispose();
+        _queryTimer?.Dispose();
         activeSnapshotQuery?.Cancel();
         SetFilterRefreshStatus(refreshing: false);
         _service.StatusChanged -= OnStatusChanged;
@@ -573,28 +612,16 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         _automaticUpdateCancellation?.Cancel();
     }
 
-    private async Task ExecuteSnapshotAsync(
-        Func<CancellationToken, Task<DashboardSnapshot>> operation,
-        DashboardSnapshotApplyPurpose purpose,
-        long requestGeneration,
-        CancellationToken cancellationToken)
+    private async Task RunSnapshotQueryAsync(SnapshotQueryRequest query, bool unservedUsageChange)
     {
+        var purpose = query.Purpose;
+        var requestGeneration = query.Generation;
+        var cancellationToken = query.Cancellation.Token;
+        var statusAtStart = _displayedStatus;
         BeginBusy();
-        var unservedUsageChange = false;
         try
         {
-            if (purpose != DashboardSnapshotApplyPurpose.InitialLoad)
-            {
-                lock (_queryPumpLock)
-                {
-                    if (!IsCurrentSnapshotRequest(requestGeneration, cancellationToken)) return;
-                    // The query reads the data already announced. Later signals can schedule another query.
-                    unservedUsageChange = _dataRefreshPending;
-                    _dataRefreshPending = false;
-                }
-            }
-
-            var snapshot = await operation(cancellationToken).ConfigureAwait(false);
+            var snapshot = await _service.QueryAsync(CreateRequest(), cancellationToken).ConfigureAwait(false);
             if (!IsCurrentSnapshotRequest(requestGeneration, cancellationToken)) return;
             var applied = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!QueueUi(() =>
@@ -607,6 +634,9 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
 
                 try
                 {
+                    // Collector progress can advance while the service aggregates the query.
+                    if (_displayedStatus is { } latest && !ReferenceEquals(statusAtStart, latest))
+                        snapshot = snapshot with { Collector = latest };
                     ApplySnapshot(snapshot, purpose);
                     if ((purpose == DashboardSnapshotApplyPurpose.UserFilter || _filterRefreshError is not null)
                         && IsCurrentSnapshotRequest(requestGeneration, cancellationToken))
@@ -629,7 +659,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         {
             if (!IsCurrentSnapshotRequest(requestGeneration, cancellationToken)) return;
             // A failed automatic refresh waits for the next usage signal instead of retrying in a loop.
-            if (purpose == DashboardSnapshotApplyPurpose.DataRefresh) unservedUsageChange = false;
+            if (purpose != DashboardSnapshotApplyPurpose.UserFilter) unservedUsageChange = false;
 
             QueueUi(() =>
             {
@@ -648,14 +678,16 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         }
         finally
         {
-            if (unservedUsageChange)
+            bool hasPendingQuery;
+            lock (_queryPumpLock)
             {
-                lock (_queryPumpLock)
-                {
-                    if (Volatile.Read(ref _disposed) == 0) _dataRefreshPending = true;
-                }
+                _activeSnapshotQuery = null;
+                if (unservedUsageChange && Volatile.Read(ref _disposed) == 0) _dataRefreshPending = true;
+                hasPendingQuery = _dashboardVisible && (_pendingFilterQuery is not null || _dataRefreshPending);
             }
+            query.Dispose();
             EndBusy();
+            if (hasPendingQuery) QueueUi(() => _ = StartQueryPumpAsync());
         }
     }
 
@@ -665,16 +697,14 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         lock (_queryPumpLock)
         {
             if (Volatile.Read(ref _disposed) != 0) return;
-            _pendingFilterQuery = new PendingFilterQuery(
-                delay,
-                _timeProvider.GetTimestamp(),
-                Interlocked.Increment(ref _snapshotRequestGeneration));
+            Interlocked.Increment(ref _snapshotRequestGeneration);
+            _pendingFilterQuery = new PendingFilterQuery(delay, _timeProvider.GetTimestamp());
             activeSnapshotQuery = _activeSnapshotQuery;
         }
 
         SetFilterRefreshStatus(refreshing: true);
         activeSnapshotQuery?.Cancel();
-        StartQueryPump();
+        _ = StartQueryPumpAsync();
     }
 
     private void FlushPendingFilterQuery()
@@ -685,107 +715,88 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
             _pendingFilterQuery = query with { Delay = TimeSpan.Zero };
         }
 
-        StartQueryPump();
+        _ = StartQueryPumpAsync();
     }
 
     internal void SetDashboardVisible(bool visible)
     {
+        SnapshotQueryRequest? active;
         lock (_queryPumpLock)
         {
             if (_dashboardVisible == visible || Volatile.Read(ref _disposed) != 0) return;
             _dashboardVisible = visible;
-            if (!visible || !_initialized) return;
-            _dataRefreshPending = true;
+            active = _activeSnapshotQuery;
+            _pendingStatus = null;
+            _dataRefreshQueuedAt = null;
+            _dataRefreshPending = visible && _initialized && !_initialLoadPending;
+            if (!visible)
+            {
+                _queryTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                if (IsFilterRefreshing)
+                    _pendingFilterQuery = new PendingFilterQuery(TimeSpan.Zero, _timeProvider.GetTimestamp());
+            }
         }
 
-        StartQueryPump();
+        if (visible) _ = StartQueryPumpAsync();
+        else active?.Cancel();
     }
 
     // Run on the UI thread so a background refresh captures the latest selections.
-    private void StartQueryPump()
+    private Task StartQueryPumpAsync()
     {
         SnapshotQueryRequest query;
+        bool unservedUsageChange;
         lock (_queryPumpLock)
         {
             if (!_initialized || !_dashboardVisible || _activeSnapshotQuery is not null
-                || Volatile.Read(ref _disposed) != 0) return;
+                || Volatile.Read(ref _disposed) != 0) return Task.CompletedTask;
 
-            if (_pendingFilterQuery is { } filterQuery)
-            {
-                var delay = filterQuery.Delay - _timeProvider.GetElapsedTime(filterQuery.ScheduledAt);
-                if (delay > TimeSpan.Zero)
-                {
-                    _filterQueryTimer.Change(delay, Timeout.InfiniteTimeSpan);
-                    return;
-                }
+            if (_pendingFilterQuery is null && !_dataRefreshPending && !_initialLoadPending)
+                return Task.CompletedTask;
 
-                _filterQueryTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-                query = new SnapshotQueryRequest(
-                    CaptureQuerySelection(),
-                    DashboardSnapshotApplyPurpose.UserFilter,
-                    filterQuery.Generation);
-                _pendingFilterQuery = null;
-            }
-            else if (_dataRefreshPending)
+            var delay = _pendingFilterQuery is { } filterQuery
+                ? filterQuery.Delay - _timeProvider.GetElapsedTime(filterQuery.ScheduledAt)
+                : _dataRefreshQueuedAt is { } queuedAt
+                    ? DataRefreshDelay - _timeProvider.GetElapsedTime(queuedAt)
+                    : TimeSpan.Zero;
+            if (delay > TimeSpan.Zero)
             {
-                query = new SnapshotQueryRequest(
-                    CaptureQuerySelection(),
-                    DashboardSnapshotApplyPurpose.DataRefresh,
-                    Volatile.Read(ref _snapshotRequestGeneration));
-            }
-            else
-            {
-                return;
+                _queryTimer ??= _timeProvider.CreateTimer(
+                    state => QueueUi(() => _ = StartQueryPumpAsync()),
+                    state: null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _queryTimer.Change(delay, Timeout.InfiniteTimeSpan);
+                return Task.CompletedTask;
             }
 
+            _queryTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            var purpose = _pendingFilterQuery is not null
+                ? DashboardSnapshotApplyPurpose.UserFilter
+                : _initialLoadPending ? DashboardSnapshotApplyPurpose.InitialLoad : DashboardSnapshotApplyPurpose.DataRefresh;
+            query = new SnapshotQueryRequest(purpose, _snapshotRequestGeneration);
+            // This query reads the data already announced. Later signals can schedule another query.
+            unservedUsageChange = _dataRefreshPending;
+            _pendingFilterQuery = null;
+            _initialLoadPending = false;
+            _dataRefreshPending = false;
+            _dataRefreshQueuedAt = null;
             _activeSnapshotQuery = query;
         }
 
-        _ = Task.Run(() => RunSnapshotQueryAsync(query));
+        return RunSnapshotQueryAsync(query, unservedUsageChange);
     }
 
-    private async Task RunSnapshotQueryAsync(SnapshotQueryRequest query)
+    private DashboardQueryRequest CreateRequest()
     {
-        var cancellationToken = query.Cancellation.Token;
-        try
-        {
-            await ExecuteSnapshotAsync(
-                token => _service.QueryAsync(query.Selection.CreateRequest(_timeProvider.GetUtcNow()), token),
-                query.Purpose,
-                query.Generation,
-                cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            bool hasPendingQuery;
-            lock (_queryPumpLock)
-            {
-                _activeSnapshotQuery = null;
-                hasPendingQuery = _pendingFilterQuery is not null || _dataRefreshPending;
-            }
-
-            query.Dispose();
-            if (hasPendingQuery) QueueUi(StartQueryPump);
-        }
-    }
-
-    private DashboardQuerySelection CaptureQuerySelection()
-    {
-        ImmutableArray<string>? models = ModelOptions.Count == 0 || ModelOptions.All(value => value.IsSelected)
-            ? null
-            : ModelOptions.Where(value => value.IsSelected).Select(value => value.Model).ToImmutableArray();
-        ImmutableArray<SubjectFilter>? subjects = AgentOptions.Count == 0 || AgentOptions.All(value => value.IsSelected)
-            ? null
-            : AgentOptions.Where(value => value.IsSelected).Select(value => value.Subject).ToImmutableArray();
-        return new(_customRange, RangeHours, models, subjects, SelectedMainThreadId);
+        var end = _customRange?.EndUtc ?? _timeProvider.GetUtcNow();
+        var start = _customRange?.StartUtc ?? end.AddHours(-RangeHours);
+        return new(start, end, _selectedModels, _selectedSubjects, SelectedMainThreadId);
     }
 
     private void ApplySnapshot(
         DashboardSnapshot snapshot,
         DashboardSnapshotApplyPurpose purpose)
     {
-        var collector = _notifiedCollectorStatus ?? snapshot.Collector;
-        ApplyStatus(collector, synchronizeDiagnostics: false);
+        ApplyStatus(snapshot.Collector, synchronizeDiagnostics: false);
         DashboardCollectionReconciler.Synchronize(
             MainThreadOptions,
             snapshot.RecentMainThreads
@@ -798,29 +809,30 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
             static (current, incoming) => current.UpdateFrom(incoming));
         var summary = snapshot.Result.Summary;
         var totalCost = summary.Cost.Total;
+        UnpricedUsageText = summary.UnpricedTokens > 0
+            ? $"当前筛选中有 {summary.UnpricedTokens:N0} 个 token 未定价, 已计入用量, 未计入费用."
+            : string.Empty;
         var input = new DashboardPresentationInput(
             (MetricCard[])[
                 new("基准费用", FormatCost(summary.Cost.BaselineTotal)),
                 new("实际费用", FormatCost(summary.Cost.Total)),
-                new("长上下文费用倍率", FormatMultiplier(summary.Cost.LongContextCostMultiplier)),
                 new("加速费用倍率", FormatMultiplier(summary.Cost.FastModeCostMultiplier)),
             ],
             DashboardCostComposition.From(summary.Cost),
             snapshot.Result.ByModel
-                .OrderBy(row => ModelDisplayOrder(row.Key[0]))
-                .ThenBy(row => row.Key[0], StringComparer.Ordinal)
+                .OrderBy(row => ModelDisplayOrder(row.Model))
+                .ThenBy(row => row.Model, StringComparer.Ordinal)
                 .Select(row =>
                 {
                     var presentation = DashboardCostMultiplierPresentation.From(
                         row.Summary.Cost.Total,
                         totalCost,
-                        row.Summary.Cost.LongContextCostMultiplier,
                         row.Summary.Cost.FastModeCostMultiplier,
                         row.Summary.UnpricedTokens < row.Summary.CanonicalTotalTokens);
                     return new ModelUsageRow(
-                        row.Key[0], FormatTokens(row.Summary.CanonicalTotalTokens), FormatTokens(row.Summary.UncachedInputTokens),
+                        row.Model, row.Summary.UnpricedTokens, FormatTokens(row.Summary.CanonicalTotalTokens), FormatTokens(row.Summary.UncachedInputTokens),
                         FormatTokens(row.Summary.CachedInputTokens), FormatTokens(row.Summary.OutputTokens),
-                        FormatTokens(row.Summary.ReasoningOutputTokens), presentation.LongContextCostMultiplier, presentation.FastModeCostMultiplier, presentation.Share);
+                        FormatTokens(row.Summary.ReasoningOutputTokens), presentation.FastModeCostMultiplier, presentation.Share);
                 })
                 .ToArray(),
             DashboardSubjectOrdering.SortByDescendingCost(snapshot.Result.ByRole)
@@ -829,7 +841,6 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
                     var presentation = DashboardCostMultiplierPresentation.From(
                         row.Summary.Cost.Total,
                         totalCost,
-                        row.Summary.Cost.LongContextCostMultiplier,
                         row.Summary.Cost.FastModeCostMultiplier,
                         row.Summary.UnpricedTokens < row.Summary.CanonicalTotalTokens);
                     return new SubjectUsageRow(
@@ -837,33 +848,33 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
                         row.ThreadCount.ToString("N0", CultureInfo.CurrentCulture), FormatTokens(row.Summary.CanonicalTotalTokens),
                         FormatTokens(row.Summary.UncachedInputTokens), FormatTokens(row.Summary.CachedInputTokens),
                         FormatTokens(row.Summary.OutputTokens), FormatTokens(row.Summary.ReasoningOutputTokens),
-                        presentation.LongContextCostMultiplier, presentation.FastModeCostMultiplier, presentation.Share);
+                        presentation.FastModeCostMultiplier, presentation.Share);
                 })
                 .ToArray(),
-            (DiagnosticRow[])[
-                .. CreateStatusDiagnostics(collector),
-                CreatePlatformStatusDiagnostic(),
-                new("Malformed lines", snapshot.Result.Diagnostics.MalformedLines.ToString("N0", CultureInfo.CurrentCulture), "不可信 JSONL 已跳过"),
-            ],
+            CreateStatusDiagnostics(snapshot.Collector),
             snapshot.Result.Facets.Models
                 .OrderBy(value => ModelDisplayOrder(value.Model))
                 .ThenBy(value => value.Model, StringComparer.Ordinal)
-                .Select(value => new ModelFilterOption(value.Model))
+                .Select(value => new ModelFilterOption(
+                    value.Model,
+                    _selectedModels is not { } models || models.Contains(value.Model, StringComparer.Ordinal)))
                 .ToArray(),
             snapshot.Result.Facets.Subjects
                 .OrderBy(value => DashboardSubjectOrdering.SemanticOrder(
                     UsageAccounting.ThreadTypeText(value.Subject.ThreadType),
                     value.Subject.AgentRole))
                 .ThenBy(value => value.Subject.AgentRole, StringComparer.Ordinal)
-                .Select(value => new SubjectFilterOption(value.Subject))
+                .Select(value => new SubjectFilterOption(
+                    value.Subject,
+                    _selectedSubjects is not { } subjects || subjects.Contains(value.Subject)))
                 .ToArray());
         var application = _snapshotApplicationLifecycle.Begin(
             purpose,
             _presentation.WouldApplyHaveStructuralChanges(input));
         SnapshotApplying?.Invoke(this, application);
-        UnsubscribeOptions();
+        if (application.HasStructuralChanges) UnsubscribeOptions();
         var result = _presentation.Apply(input);
-        SubscribeOptions();
+        if (application.HasStructuralChanges) SubscribeOptions();
         SnapshotApplied?.Invoke(this, DashboardSnapshotApplicationLifecycle.Complete(application, result));
     }
 
@@ -881,8 +892,22 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
 
     private void OnFilterOptionChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (args.PropertyName == nameof(ModelFilterOption.IsSelected))
-            ScheduleFilterQuery(OptionDebounce);
+        if (_selectingAll || args.PropertyName != nameof(ModelFilterOption.IsSelected)) return;
+        // The visible facets can shrink when the time range or main thread changes.
+        // Only an explicit selection change may replace the user's filter.
+        if (sender is ModelFilterOption)
+        {
+            _selectedModels = ModelOptions.All(option => option.IsSelected)
+                ? null
+                : ModelOptions.Where(option => option.IsSelected).Select(option => option.Model).ToImmutableArray();
+        }
+        else if (sender is SubjectFilterOption)
+        {
+            _selectedSubjects = AgentOptions.All(option => option.IsSelected)
+                ? null
+                : AgentOptions.Where(option => option.IsSelected).Select(option => option.Subject).ToImmutableArray();
+        }
+        ScheduleFilterQuery(OptionDebounce);
     }
 
     private async Task LoadStartupStateAsync(CancellationToken cancellationToken)
@@ -914,35 +939,56 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         _suppressStartupUpdate = false;
     }
 
-    private void OnStatusChanged(object? sender, DashboardApplicationStatus status) => QueueUi(() =>
+    private void OnStatusChanged(object? sender, DashboardApplicationStatus status)
     {
-        if (status.Collector is { } collector)
+        if (status.Collector is not { } collector) return;
+        lock (_queryPumpLock)
         {
-            if (collector == _notifiedCollectorStatus) return;
-            _notifiedCollectorStatus = collector;
-            ApplyStatus(collector);
+            if (!_dashboardVisible || Volatile.Read(ref _disposed) != 0) return;
+            var queued = _pendingStatus is not null;
+            _pendingStatus = collector;
+            if (queued) return;
         }
-        else if (_notifiedCollectorStatus is null)
-        {
-            CollectorStatusText = "正在启动采集器";
-        }
-    });
 
-    private void OnUsageChanged(object? sender, EventArgs args)
+        QueueUi(() =>
+        {
+            CollectorStatus latest;
+            lock (_queryPumpLock)
+            {
+                if (!_dashboardVisible || _pendingStatus is null || Volatile.Read(ref _disposed) != 0) return;
+                latest = _pendingStatus;
+                _pendingStatus = null;
+            }
+            if (latest == _displayedStatus) return;
+            // A rolling window can lose events even when the ledger did not change.
+            var inventoryAdvanced = _customRange is null
+                && _displayedStatus is { } previous
+                && latest.LastSuccessfulInventoryUtc is { } completed
+                && (previous.LastSuccessfulInventoryUtc is not { } last || completed > last);
+            ApplyStatus(latest);
+            if (inventoryAdvanced) ScheduleDataRefresh();
+        });
+    }
+
+    private void OnUsageChanged(object? sender, EventArgs args) => ScheduleDataRefresh();
+
+    private void ScheduleDataRefresh()
     {
         bool startPump;
         lock (_queryPumpLock)
         {
-            if (_dataRefreshPending || Volatile.Read(ref _disposed) != 0) return;
+            if (!_initialized || !_dashboardVisible || _dataRefreshPending || Volatile.Read(ref _disposed) != 0) return;
             _dataRefreshPending = true;
-            startPump = _initialized && _dashboardVisible && _activeSnapshotQuery is null;
+            _dataRefreshQueuedAt = _timeProvider.GetTimestamp();
+            startPump = _activeSnapshotQuery is null && _pendingFilterQuery is null;
         }
 
-        if (startPump) QueueUi(StartQueryPump);
+        if (startPump) QueueUi(() => _ = StartQueryPumpAsync());
     }
 
     private void ApplyStatus(CollectorStatus status, bool synchronizeDiagnostics = true)
     {
+        _displayedStatus = status;
         _collectorConflicts = status.Conflicts;
         var healthStatus = status.Phase switch
         {
@@ -1015,9 +1061,11 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         new("源文件", SourceFilesText, "已发现的 rollout JSONL"),
         new("待处理文件", RetryQueueText, "等待处理的源文件"),
         new("观察覆盖", CoverageText, "本次运行的数据观察范围"),
+        CreatePlatformStatusDiagnostic(),
         new("Collector phase", collector.Phase.ToString(), collector.Message),
         new("Pending files", RetryQueueText, $"已知 {SourceFilesText} 个源文件"),
         new("Cooperative yields", collector.Diagnostics.CooperativeYieldCount.ToString("N0", CultureInfo.CurrentCulture), "分片主动让出执行权"),
+        new("Malformed lines", collector.Diagnostics.MalformedLines.ToString("N0", CultureInfo.CurrentCulture), "不可信 JSONL 已跳过"),
         new("扫描文件", collector.Diagnostics.FilesScanned.ToString("N0", CultureInfo.CurrentCulture), "扫描阶段累计处理的源文件"),
         new("重复累计快照", collector.Diagnostics.DuplicateSnapshotsSkipped.ToString("N0", CultureInfo.CurrentCulture), "已跳过的相邻累计快照"),
         new("无拆分快照", collector.Diagnostics.ZeroBreakdownSnapshotsSkipped.ToString("N0", CultureInfo.CurrentCulture), "已跳过的无拆分累计快照"),
@@ -1132,29 +1180,12 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
         _ => Color.FromArgb(0xFF, 0x82, 0x90, 0xA3),
     });
 
-    private readonly record struct PendingFilterQuery(TimeSpan Delay, long ScheduledAt, long Generation);
-
-    private readonly record struct DashboardQuerySelection(
-        DashboardCustomRange? CustomRange,
-        double RangeHours,
-        ImmutableArray<string>? Models,
-        ImmutableArray<SubjectFilter>? Subjects,
-        string? MainThreadId)
-    {
-        public DashboardQueryRequest CreateRequest(DateTimeOffset now) => new(
-            CustomRange?.StartUtc ?? now.AddHours(-RangeHours),
-            CustomRange?.EndUtc ?? now,
-            Models,
-            Subjects,
-            MainThreadId);
-    }
+    private readonly record struct PendingFilterQuery(TimeSpan Delay, long ScheduledAt);
 
     private sealed class SnapshotQueryRequest(
-        DashboardQuerySelection selection,
         DashboardSnapshotApplyPurpose purpose,
         long generation) : IDisposable
     {
-        public DashboardQuerySelection Selection { get; } = selection;
         public DashboardSnapshotApplyPurpose Purpose { get; } = purpose;
         public long Generation { get; } = generation;
         public CancellationTokenSource Cancellation { get; } = new();
@@ -1268,17 +1299,19 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
     private static string FormatMultiplier(decimal? value) => value is { } multiplier ? $"×{multiplier:N2}" : "—";
     private static int ModelDisplayOrder(string model) => model switch
     {
-        "gpt-6.2-astra" => 0,
-        "gpt-6.2-sol" => 1,
-        "gpt-6-astra" => 2,
-        "gpt-6.1-sol" => 3,
-        "gpt-6.1-terra" => 4,
-        "gpt-6-sol" => 5,
-        "gpt-6-luna" => 6,
-        "gpt-5.6-sol" => 7,
-        "gpt-5.6-terra" => 8,
-        "gpt-5.6-luna" => 9,
-        "Others" => 10,
+        "gpt-6.3-astra" => 0,
+        "gpt-6.2-astra" => 1,
+        "gpt-6.2-sol" => 2,
+        "gpt-6-astra" => 3,
+        "gpt-6.1-sol" => 4,
+        "gpt-6.1-terra" => 5,
+        "gpt-6-sol" => 6,
+        "gpt-6-luna" => 7,
+        "gpt-5.6-sol" => 8,
+        "gpt-5.6-terra" => 9,
+        "gpt-5.6-luna" => 10,
+        UsageAccounting.OtherModelCategory => 12,
+        UsageAccounting.UnknownAttributionCategory => 13,
         _ => 11,
     };
 
@@ -1286,7 +1319,6 @@ public sealed class DashboardViewModel : INotifyPropertyChanged, IDisposable
     {
         "main" => "主线程",
         "subagent" => "子代理",
-        "guardian_review" => "guardian_review",
         _ => threadType,
     };
 

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CodexUsage.Domain;
 using CodexUsage.Infrastructure.Collection;
 using Microsoft.Data.Sqlite;
@@ -56,6 +57,58 @@ public sealed class CollectionIntegrationTests
         Assert.Equal(2, events.Count);
         Assert.Equal(30, events.Sum(value => value.InputTokens));
         Assert.Equal(12, events.Sum(value => value.OutputTokens));
+    }
+
+    [Fact]
+    public async Task RestartReusesLegacyCheckpointWithoutLookingUpMissingMaintenanceAttribution()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        var databasePath = Path.Combine(temporary.Path, "usage.sqlite");
+        const string id = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var path = Path.Combine(codexHome, "sessions", $"rollout-{id}.jsonl");
+        var legacy = Rollout(id,
+            Line("response_item", new { type = "message", content = new string('x', 200_000) }),
+            Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14]));
+        var content = Line("session_meta", new { id, source = new { @internal = "memory_consolidation" } })
+            + legacy[legacy.IndexOf('\n')..];
+        WriteRollout(path, content);
+        var file = new FileInfo(path);
+        var modified = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+        var boundary = HashBoundary(content);
+
+        // Earlier revision 22 checkpoints classified this source as main and had no maintenance flag.
+        var parsed = RolloutParser.ParseChunk(legacy, id);
+        var usage = Assert.Single(parsed.Events);
+        var state = JsonNode.Parse(RolloutParserStateCodec.Serialize(parsed.State))!;
+        state["metadata"]!.AsObject().Remove("isMaintenance");
+        var json = state.ToJsonString();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json))).ToLowerInvariant();
+        using (var store = new UsageStore(databasePath, protectedPathPolicy: ProtectedPathPolicy.ForCodexHome(codexHome)))
+        {
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var identity = new WindowsSourceIdentityReader().Read(stream, path, file.Length, modified);
+            store.ReplaceCanonicalRollout(new ReplaceCanonicalRolloutInput(
+                parsed.Metadata,
+                [new UsageEventInput(0, DateTimeOffset.Parse(usage.TimestampUtc).ToUnixTimeMilliseconds(),
+                    usage.Model, 10, 2, 4, 1, usage.DeterministicSignature, usage.ServiceTier)],
+                new CanonicalSourceInput(path, file.Length, modified, file.Length, boundary, PrefixStatus.Matches, 1, null),
+                1, null,
+                new RolloutCheckpointInput(path, id, 3, 22, identity, file.Length, modified, file.Length,
+                    boundary, json, hash, 0, 0, 0, 1)));
+            store.SetCollectorState("rollout_parser_revision", "22", 1);
+        }
+
+        long bytesRead = 0;
+        var hooks = new CollectorTestHooks(SourceBytesRead: value => bytesRead += value);
+        await using var collector = CreateCollector(codexHome, temporary.Path, hooks);
+        var status = await StartAndWaitForInventoryAsync(collector);
+        Assert.Equal(0, status.ChangedFilesLastSync);
+        Assert.Equal(64 * 1024, bytesRead);
+        var dashboard = await collector.QueryDashboardAsync(new UsageWindow(0, 4_102_444_800_000), 20);
+        var bucket = Assert.Single(dashboard.Buckets);
+        Assert.Equal(id, bucket.ThreadId);
+        Assert.Equal(14, bucket.InputTokens + bucket.OutputTokens);
     }
 
     [Fact]
@@ -224,6 +277,77 @@ public sealed class CollectionIntegrationTests
         Assert.Equal(2, (await collector.QueryEventsAsync(AllTimeQuery())).Count);
         Assert.Equal("Original title", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
         Assert.Equal(conversationId, (await WaitForSessionIndexTitleAsync(collector, "Retried title")).ConversationId);
+    }
+
+    [Fact]
+    public async Task SessionIndexOnlyAdvancesUsageRevisionForEffectiveTitleChanges()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        var indexPath = Path.Combine(codexHome, "session_index.jsonl");
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var rolloutPath = Path.Combine(codexHome, "sessions", "rollout-index-revision.jsonl");
+        WriteRollout(rolloutPath, Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        WriteSessionIndex(codexHome, conversationId, "Alpha", "2026-08-08T10:00:00Z");
+        await using var collector = CreateCollector(codexHome, temporary.Path);
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        Assert.Equal("Alpha", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+
+        var unchanged = await collector.RefreshAsync();
+        Assert.False(unchanged.UsageChanged);
+        Assert.Equal(initial.UsageRevision, unchanged.Status.UsageRevision);
+        WriteSessionIndex(codexHome, conversationId, "Alpha", "2026-08-08T10:01:00Z");
+        Assert.False((await collector.RefreshAsync()).UsageChanged);
+
+        var modifiedAt = File.GetLastWriteTimeUtc(indexPath);
+        WriteSessionIndex(codexHome, conversationId, "Bravo", "2026-08-08T10:01:00Z");
+        File.SetLastWriteTimeUtc(indexPath, modifiedAt);
+        var renamed = await collector.RefreshAsync();
+        Assert.True(renamed.UsageChanged);
+        Assert.Equal(initial.UsageRevision + 1, renamed.Status.UsageRevision);
+        Assert.Equal("Bravo", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+
+        File.WriteAllText(indexPath, "{not-json}\n");
+        Assert.False((await collector.RefreshAsync()).UsageChanged);
+        Assert.False((await collector.RefreshAsync()).UsageChanged);
+        Assert.Equal("Bravo", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+        using var store = new UsageStore(Path.Combine(temporary.Path, "usage.sqlite"));
+        Assert.Equal(1, store.CountDiagnosticsForTest("session-index-invalid-records"));
+
+        File.Delete(indexPath);
+        var missing = await collector.RefreshAsync();
+        Assert.True(missing.UsageChanged);
+        Assert.Equal(initial.UsageRevision + 2, missing.Status.UsageRevision);
+        Assert.Empty(Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+        Assert.False((await collector.RefreshAsync()).UsageChanged);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestartWithInvalidOrUnavailableSessionIndexRetainsTheMainTitleWhenAppendingUsage(bool unavailable)
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var path = Path.Combine(codexHome, "sessions", "rollout-index-restart.jsonl");
+        WriteRollout(path, Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        WriteSessionIndex(codexHome, conversationId, "Original", "2026-08-08T10:00:00Z");
+        await using (var initial = CreateCollector(codexHome, temporary.Path))
+        {
+            await StartAndWaitForInventoryAsync(initial);
+            Assert.Equal("Original", Assert.Single(await initial.QueryRecentMainThreadsAsync(10)).Title);
+        }
+
+        var indexPath = Path.Combine(codexHome, "session_index.jsonl");
+        if (!unavailable) File.WriteAllText(indexPath, "{not-json}\n");
+        using var indexLock = unavailable ? File.Open(indexPath, FileMode.Open, FileAccess.Read, FileShare.None) : null;
+        File.AppendAllText(path, Token([5, 1, 2, 1, 7], [15, 3, 6, 2, 21], "2026-07-15T01:03:03.004Z") + "\n");
+        await using var restarted = CreateCollector(codexHome, temporary.Path);
+        await StartAndWaitForInventoryAsync(restarted);
+
+        Assert.Equal(2, (await restarted.QueryEventsAsync(AllTimeQuery())).Count);
+        Assert.Equal("Original", Assert.Single(await restarted.QueryRecentMainThreadsAsync(10)).Title);
     }
 
     [Fact]
@@ -406,6 +530,124 @@ public sealed class CollectionIntegrationTests
         Assert.Equal(7, usage.InputTokens);
         Assert.Equal(CollectorPhase.Degraded, status.Phase);
         Assert.Null(status.LastSuccessfulInventoryUtc);
+    }
+
+    [Fact]
+    public async Task DashboardTracksRecentActivityWithoutRecountingUnchangedUsage()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string first = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        const string second = "019fe0d7-dd65-7412-8fa0-ea96334569dd";
+        var path = Path.Combine(codexHome, "sessions", "rollout-first.jsonl");
+        WriteRollout(path, Rollout(first,
+            Line("turn_context", new { turn_id = "turn-a", model = "gpt-6.3-astra" }),
+            Token([100, 20, 30, 10, 130], [100, 20, 30, 10, 130])));
+        WriteRollout(Path.Combine(codexHome, "sessions", "rollout-second.jsonl"),
+            Rollout(second, Line("event_msg", new { type = "task_complete" }, "2026-07-15T02:00:00Z")));
+        await using var collector = CreateCollector(codexHome, temporary.Path);
+        await StartAndWaitForInventoryAsync(collector);
+        var window = new UsageWindow(0, 4_102_444_800_000);
+        var initial = await collector.QueryDashboardAsync(window, 20);
+        Assert.Equal([second, first], initial.RecentMainThreads.Select(row => row.ConversationId));
+        Assert.Equal("gpt-6.3-astra", Assert.Single(initial.Buckets).Model);
+
+        File.AppendAllText(path, Line("event_msg", new { type = "task_complete" }, "2026-07-15T03:00:00Z") + "\n");
+        var refreshed = await collector.RefreshAsync();
+        var updated = await collector.QueryDashboardAsync(window, 20);
+
+        Assert.True(refreshed.UsageChanged);
+        Assert.Equal(initial.Status.UsageRevision + 1, updated.Status.UsageRevision);
+        Assert.Equal([first, second], updated.RecentMainThreads.Select(row => row.ConversationId));
+        Assert.True(initial.Buckets == updated.Buckets);
+        File.AppendAllText(path, Line("turn_context", new { turn_id = "turn-b", model = "gpt-reserve" }) + "\n"
+            + Token([50, 10, 10, 5, 60], [150, 30, 40, 15, 190], "2026-07-15T04:00:00Z") + "\n");
+        await collector.RefreshAsync();
+        var appended = await collector.QueryDashboardAsync(window, 20);
+        var result = UsageAccounting.QueryBuckets(appended.Buckets, ScanDiagnostics.Empty, null, null);
+        Assert.Equal(2, result.Summary.Calls);
+        Assert.Equal(190, result.Summary.CanonicalTotalTokens);
+        Assert.Equal(60, result.Summary.UnpricedTokens);
+        Assert.Equal(0.001848m, result.Summary.Cost.Total);
+    }
+
+    [Fact]
+    public async Task DashboardExcludesAutoReviewGuardiansCompactionAndMemoryAcrossRestart()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        string WriteSession(string id, object source, string? threadSource = null, string model = "gpt-5.6-sol")
+        {
+            var path = Path.Combine(codexHome, "sessions", $"rollout-{id}.jsonl");
+            WriteRollout(path, string.Join('\n',
+                Line("session_meta", new { id, source, thread_source = threadSource }),
+                Line("turn_context", new { turn_id = "turn-a", model }),
+                Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])) + "\n");
+            return path;
+        }
+
+        WriteSession("legacy", "cli", "user", "codex-auto-review");
+        WriteSession("approval", new { subagent = new { other = "guardian" } }, "guardian_review", "codex-auto-review");
+        WriteSession("guardian", new { @internal = "guardian" });
+        WriteSession("guardian-role", new { subagent = new { thread_spawn = new { agent_role = "guardian" } } });
+        WriteSession("reviewer", new { subagent = new { thread_spawn = new { agent_role = "reviewer" } } });
+        var compact = WriteSession("compact", new { subagent = "compact" });
+        var memory = WriteSession("memory", new { @internal = "memory_consolidation" });
+        var window = new UsageWindow(0, 4_102_444_800_000);
+        async Task AssertOnlyReviewerAsync(UsageCollector collector)
+        {
+            var buckets = (await collector.QueryDashboardAsync(window, 20)).Buckets;
+            Assert.Equal("reviewer", Assert.Single(buckets).AgentRole);
+            var result = UsageAccounting.QueryBuckets(buckets, ScanDiagnostics.Empty, null, null);
+            Assert.Equal(1, result.Summary.Calls);
+            Assert.Equal(14, result.Summary.CanonicalTotalTokens);
+            Assert.Equal(0, result.Summary.UnpricedTokens);
+            Assert.Equal(0.000161m, result.Summary.Cost.Total);
+            Assert.Equal("gpt-5.6-sol", Assert.Single(result.ByModel).Model);
+            Assert.Equal("reviewer", Assert.Single(result.ByRole).AgentRole);
+            var reviewer = new SubjectFilter(ThreadType.Subagent, "reviewer");
+            Assert.Equal(new ModelFacetOption("gpt-5.6-sol", 14, 0.000161m), Assert.Single(result.Facets.Models));
+            Assert.Equal(new SubjectFacetOption(reviewer, 14, 0.000161m), Assert.Single(result.Facets.Subjects));
+            var filtered = UsageAccounting.QueryBuckets(buckets, ScanDiagnostics.Empty, ["gpt-5.6-sol"], [reviewer]);
+            Assert.Equal(result.Summary, filtered.Summary);
+        }
+
+        await using (var initial = CreateCollector(codexHome, temporary.Path))
+        {
+            await StartAndWaitForInventoryAsync(initial);
+            await AssertOnlyReviewerAsync(initial);
+        }
+
+        await using var restarted = CreateCollector(codexHome, temporary.Path);
+        await StartAndWaitForInventoryAsync(restarted);
+        foreach (var path in new[] { compact, memory })
+            File.AppendAllText(path, Token([20, 4, 8, 2, 28], [30, 6, 12, 3, 42]) + "\n");
+        var refreshed = await restarted.RefreshAsync();
+        Assert.Equal(CollectorPhase.Watching, refreshed.Status.Phase);
+        await AssertOnlyReviewerAsync(restarted);
+    }
+
+    [Fact]
+    public async Task CancelingAnActiveDashboardReadLeavesTheCollectorReadyForTheNextRequest()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        WriteRollout(Path.Combine(codexHome, "sessions", "rollout-canceled-query.jsonl"),
+            Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        using var cancellation = new CancellationTokenSource();
+        await using var collector = CreateCollector(codexHome, temporary.Path, new CollectorTestHooks(
+            BeforeQuery: cancellation.Cancel));
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var window = new UsageWindow(0, 4_102_444_800_000);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => collector.QueryDashboardAsync(window, 20, cancellation.Token).AsTask());
+
+        var dashboard = await collector.QueryDashboardAsync(window, 20);
+        Assert.Equal(initial.UsageRevision, dashboard.Status.UsageRevision);
+        Assert.Equal(10, Assert.Single(dashboard.Buckets).InputTokens);
+        Assert.Equal(conversationId, Assert.Single(dashboard.RecentMainThreads).ConversationId);
     }
 
     [Fact]
@@ -718,7 +960,7 @@ public sealed class CollectionIntegrationTests
         var restartedStatus = await StartAndWaitForInventoryAsync(restarted);
 
         Assert.Equal(0, restartedStatus.ChangedFilesLastSync);
-        Assert.InRange(bytesRead, 1, 3 * 64 * 1024);
+        Assert.Equal(64 * 1024, bytesRead);
         var bytesAfterRestart = bytesRead;
         File.AppendAllText(rolloutPath,
             Token([20, 4, 8, 2, 28], [30, 6, 12, 3, 42], "2026-07-15T02:02:03.004Z") + "\n");
@@ -729,6 +971,44 @@ public sealed class CollectionIntegrationTests
         var events = await restarted.QueryEventsAsync(AllTimeQuery());
         Assert.Equal(2, events.Count);
         Assert.Equal(30, events.Sum(value => value.InputTokens));
+    }
+
+    [Fact]
+    public async Task RestartQueriesLedgerDuringDenseTailScanAndReadsEachBlockOnlyOnce()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        var path = Path.Combine(codexHome, "sessions", "rollout-split-token.jsonl");
+        const int windowBytes = 64 * 1024;
+        var token = Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14]);
+        var tail = string.Concat(Enumerable.Repeat("{}\r\n", 1536));
+        // Position the middle of the token record on the first reverse block boundary.
+        var padding = new string(' ', windowBytes - tail.Length - token.Length / 2 - 2);
+        WriteRollout(path, Rollout("split-token",
+            Line("response_item", new { type = "message", content = new string('x', 200_000) }),
+            token) + padding + "\n" + tail);
+        await using (var initial = CreateCollector(codexHome, temporary.Path))
+            await StartAndWaitForInventoryAsync(initial);
+
+        long bytesRead = 0;
+        long bytesAtQuery = 0;
+        Task<IReadOnlyList<StoredUsageEvent>>? query = null;
+        UsageCollector? active = null;
+        await using var restarted = CreateCollector(codexHome, temporary.Path, new CollectorTestHooks(
+            BeforeQuery: () => bytesAtQuery = bytesRead,
+            SourceBytesRead: count =>
+            {
+                bytesRead += count;
+                query ??= active!.QueryEventsAsync(AllTimeQuery()).AsTask();
+            }));
+        active = restarted;
+        var status = await StartAndWaitForInventoryAsync(restarted);
+
+        Assert.NotNull(query);
+        Assert.Equal(10, Assert.Single(await query.WaitAsync(TimeSpan.FromSeconds(2))).InputTokens);
+        Assert.Equal(windowBytes, bytesAtQuery);
+        Assert.Equal(2 * windowBytes, bytesRead);
+        Assert.Equal(0, status.ChangedFilesLastSync);
     }
 
     [Fact]
@@ -786,8 +1066,11 @@ public sealed class CollectionIntegrationTests
         Assert.Equal(30, events.Sum(value => value.InputTokens));
     }
 
-    [Fact]
-    public async Task RestartRejectsLedgerTailTokenTamperingEvenWhenOrdinalCountStillMatches()
+    [Theory]
+    [InlineData("UPDATE usage_events SET input_tokens = 99")]
+    [InlineData("UPDATE usage_events SET token_event_ordinal = 1")]
+    [InlineData("DELETE FROM usage_events")]
+    public async Task RestartRejectsLedgerTailCountOrdinalOrTokenTampering(string mutation)
     {
         using var temporary = new TemporaryDirectory();
         var codexHome = CreateCodexHome(temporary.Path);
@@ -796,7 +1079,7 @@ public sealed class CollectionIntegrationTests
         WriteRollout(rolloutPath, Rollout("ledger-tamper", Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
         await using (var initial = CreateCollector(codexHome, temporary.Path))
             await StartAndWaitForInventoryAsync(initial);
-        ExecuteDatabaseMutation(databasePath, "UPDATE usage_events SET input_tokens = 99 WHERE rollout_id = 'ledger-tamper'");
+        ExecuteDatabaseMutation(databasePath, mutation);
 
         long bytesRead = 0;
         await using var restarted = CreateCollector(codexHome, temporary.Path,
@@ -897,7 +1180,7 @@ public sealed class CollectionIntegrationTests
         var status = await StartAndWaitForInventoryAsync(restarted);
 
         Assert.Equal(0, status.ChangedFilesLastSync);
-        Assert.InRange(bytesRead, 2 * 1024 * 1024, 4 * 1024 * 1024);
+        Assert.Equal(new FileInfo(rolloutPath).Length, bytesRead);
         Assert.Equal(10, Assert.Single(await restarted.QueryEventsAsync(AllTimeQuery())).InputTokens);
     }
 
@@ -914,11 +1197,28 @@ public sealed class CollectionIntegrationTests
             await StartAndWaitForInventoryAsync(initial);
         File.Delete(missingPath);
 
-        await using var restarted = CreateCollector(codexHome, temporary.Path);
+        long bytesRead = 0;
+        long? bytesBeforeInventory = null;
+        await using var restarted = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            CooperativeItemLimit = 1,
+        }, new CollectorTestHooks(
+            BeforeInventoryEnumerationAsync: _ =>
+            {
+                bytesBeforeInventory ??= bytesRead;
+                return ValueTask.CompletedTask;
+            },
+            SourceBytesRead: value => bytesRead += value));
         var status = await StartAndWaitForInventoryAsync(restarted);
 
+        Assert.Equal(0, bytesBeforeInventory);
         Assert.Equal(1, status.ChangedFilesLastSync);
         Assert.Equal(2, (await restarted.QueryEventsAsync(AllTimeQuery())).Count);
+        await restarted.RefreshAsync();
+        Assert.Equal(new FileInfo(survivingPath).Length, bytesRead);
         using var store = new UsageStore(
             Path.Combine(temporary.Path, "usage.sqlite"),
             protectedPathPolicy: ProtectedPathPolicy.ForCodexHome(codexHome));
@@ -1657,6 +1957,170 @@ public sealed class CollectionIntegrationTests
     }
 
     [Fact]
+    public async Task WatcherPublishesChangesWhileNotificationsContinue()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var path = Path.Combine(codexHome, "sessions", "rollout-continuous.jsonl");
+        WriteRollout(path, Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(100),
+            FullInventoryInterval = TimeSpan.FromHours(1),
+        });
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var changed = new TaskCompletionSource<CollectorStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (status.UsageRevision > initial.UsageRevision) changed.TrySetResult(status);
+        };
+        File.AppendAllText(path, Token([5, 1, 2, 1, 7], [15, 3, 6, 2, 21], "2026-07-15T01:03:03.004Z") + "\n");
+        WriteSessionIndex(codexHome, conversationId, "Updated", "2026-08-08T10:00:00Z");
+        var elapsed = Stopwatch.StartNew();
+        while (!changed.Task.IsCompleted && elapsed.Elapsed < TimeSpan.FromSeconds(2))
+        {
+            collector.EnqueueWatcherObservationForTest(path);
+            collector.EnqueueSessionIndexObservationForTest();
+            await Task.Delay(10);
+        }
+
+        Assert.True(changed.Task.IsCompletedSuccessfully);
+        var status = await changed.Task;
+        Assert.Equal(initial.Diagnostics.FilesScanned + 1, status.Diagnostics.FilesScanned);
+        Assert.Equal(initial.UsageRevision + 1, status.UsageRevision);
+        Assert.Equal(2, (await collector.QueryEventsAsync(AllTimeQuery())).Count);
+        Assert.Equal("Updated", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+    }
+
+    [Fact]
+    public async Task WatcherReportsBoundedBatchesAndPublishesAllRemainingUsageAtCompletion()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchSize = 1,
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(100),
+            FullInventoryInterval = TimeSpan.FromHours(1),
+        });
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var batches = new List<CollectorStatus>();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (batches.Count == 0 && status.PendingFiles == 0) return;
+            batches.Add(status);
+            if (status.PendingFiles == 0) finished.TrySetResult();
+        };
+        var paths = Enumerable.Range(0, 3)
+            .Select(index => Path.Combine(codexHome, "sessions", $"rollout-batch-{index}.jsonl")).ToArray();
+        foreach (var path in paths)
+            WriteRollout(path, Rollout(Path.GetFileNameWithoutExtension(path), Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        foreach (var path in paths) collector.EnqueueWatcherObservationForTest(path);
+
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal([2, 1, 0], batches.Select(status => status.PendingFiles));
+        Assert.All(batches, status => Assert.Equal(1, status.ChangedFilesLastSync));
+        Assert.True(batches[^1].UsageRevision > initial.UsageRevision);
+        Assert.True(batches[^1].UsageRevision > batches[^2].UsageRevision);
+        Assert.Equal(3, (await collector.QueryEventsAsync(AllTimeQuery())).Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WatcherPublishesCompletionWhenTheLastUnregisteredPathHasDisappeared(bool retry)
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        var paths = Enumerable.Range(0, retry ? 1 : 2)
+            .Select(index => Path.Combine(codexHome, "sessions", $"rollout-temporary-{index}.jsonl")).ToArray();
+        // Delete the file between stat and read for a retry, or remove the other file before its batch.
+        var hooks = new CollectorTestHooks(FullSnapshotRead: path =>
+            File.Delete(retry ? path : paths.Single(other => other != path)));
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchSize = 1,
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(100),
+            RetryBaseDelay = TimeSpan.FromMilliseconds(10),
+        }, hooks);
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var batches = new List<CollectorStatus>();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (batches.Count == 0 && status.PendingFiles == 0) return;
+            batches.Add(status);
+            if (status.PendingFiles == 0) finished.TrySetResult();
+        };
+        foreach (var path in paths) WriteRollout(path, VoiceRollout(Path.GetFileNameWithoutExtension(path)));
+        foreach (var path in paths) collector.EnqueueWatcherObservationForTest(path);
+
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal([1, 0], batches.Select(status => status.PendingFiles));
+        Assert.Equal([1L, 0L], batches.Select(status => status.ChangedFilesLastSync));
+        Assert.Equal(retry ? CollectorPhase.Retrying : CollectorPhase.Watching, batches[0].Phase);
+        Assert.Equal(CollectorPhase.Watching, batches[1].Phase);
+        Assert.All(batches, status => Assert.Equal(initial.UsageRevision, status.UsageRevision));
+    }
+
+    [Fact]
+    public async Task SessionIndexRetryRunsBeforeAnUnrelatedWatcherWindowExpires()
+    {
+        using var temporary = new TemporaryDirectory();
+        var codexHome = CreateCodexHome(temporary.Path);
+        const string conversationId = "019fe0d7-dd64-7412-8fa0-ea96334569dd";
+        var path = Path.Combine(codexHome, "sessions", "rollout-index-retry.jsonl");
+        WriteRollout(path, Rollout(conversationId, Token([10, 2, 4, 1, 14], [10, 2, 4, 1, 14])));
+        var failNextRead = 0;
+        var failed = 0;
+        var hooks = new CollectorTestHooks(SourceBytesRead: _ =>
+        {
+            if (Interlocked.Exchange(ref failNextRead, 0) == 0) return;
+            Volatile.Write(ref failed, 1);
+            throw new IOException("Simulated transient index read failure.");
+        });
+        await using var collector = new UsageCollector(new CollectorOptions
+        {
+            CodexHome = codexHome,
+            DatabasePath = Path.Combine(temporary.Path, "usage.sqlite"),
+            EnableWatchers = false,
+            WatcherBatchWindow = TimeSpan.FromMilliseconds(250),
+            RetryBaseDelay = TimeSpan.FromMilliseconds(10),
+            FullInventoryInterval = TimeSpan.FromHours(1),
+        }, hooks);
+        var initial = await StartAndWaitForInventoryAsync(collector);
+        var firstChange = new TaskCompletionSource<CollectorStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.StatusChanged += (_, status) =>
+        {
+            if (Interlocked.Exchange(ref failed, 0) != 0) collector.EnqueueWatcherObservationForTest(path);
+            if (status.UsageRevision > initial.UsageRevision) firstChange.TrySetResult(status);
+            if (status.UsageRevision == initial.UsageRevision + 2) finished.TrySetResult();
+        };
+        File.AppendAllText(path, Token([5, 1, 2, 1, 7], [15, 3, 6, 2, 21], "2026-07-15T01:03:03.004Z") + "\n");
+        WriteSessionIndex(codexHome, conversationId, "Retried", "2026-08-08T10:00:00Z");
+        Volatile.Write(ref failNextRead, 1);
+        collector.EnqueueSessionIndexObservationForTest();
+
+        var first = await firstChange.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(0, first.ChangedFilesLastSync);
+        Assert.Equal("Retried", Assert.Single(await collector.QueryRecentMainThreadsAsync(10)).Title);
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(2, (await collector.QueryEventsAsync(AllTimeQuery())).Count);
+    }
+
+    [Fact]
     public async Task WatcherChangesDoNotResetFailureBackoffAndRepeatedDiagnosticsAreThrottled()
     {
         using var temporary = new TemporaryDirectory();
@@ -2197,6 +2661,8 @@ public sealed class CollectionIntegrationTests
         Assert.Equal(1, status.UsageRevision);
         Assert.Equal(ThreadType.GuardianReview, usage.ThreadType);
         Assert.Equal("guardian", usage.AgentRole);
+        var dashboard = await collector.QueryDashboardAsync(new UsageWindow(0, 4_102_444_800_000), 20);
+        Assert.Empty(dashboard.Buckets);
         using var verified = new UsageStore(
             databasePath,
             protectedPathPolicy: ProtectedPathPolicy.ForCodexHome(codexHome));

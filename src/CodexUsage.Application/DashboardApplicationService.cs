@@ -38,12 +38,9 @@ public sealed class DashboardApplicationService : IUsageDashboardService
 
     public event EventHandler? UsageChanged;
 
-    public async Task<DashboardSnapshot> StartAsync(
-        DashboardQueryRequest request,
-        CancellationToken cancellationToken = default)
+    public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        ValidateRequest(request);
         await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -56,8 +53,6 @@ public sealed class DashboardApplicationService : IUsageDashboardService
                 Interlocked.CompareExchange(ref _collectorStatus, status, null);
                 Volatile.Write(ref _started, true);
             }
-
-            return await QueryCoreAsync(request, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -76,7 +71,17 @@ public sealed class DashboardApplicationService : IUsageDashboardService
         {
             ThrowIfDisposed();
             EnsureStarted();
-            return await QueryCoreAsync(request, cancellationToken).ConfigureAwait(false);
+            var window = new UsageWindow(
+                RoundUpToEpochMilliseconds(request.StartUtc),
+                RoundUpToEpochMilliseconds(request.EndUtc),
+                request.MainThreadConversationId);
+            var data = await _collector.QueryDashboardAsync(window, 20, cancellationToken).ConfigureAwait(false);
+            var result = await Task.Run(
+                () => UsageAccounting.QueryBuckets(
+                    data.Buckets, ToScanDiagnostics(data.Status.Diagnostics),
+                    request.Models, request.Subjects, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return new DashboardSnapshot(data.Status, result, data.RecentMainThreads, GetEfficiencyResult());
         }
         finally
         {
@@ -119,33 +124,6 @@ public sealed class DashboardApplicationService : IUsageDashboardService
         {
             _operationGate.Release();
         }
-    }
-
-    private async Task<DashboardSnapshot> QueryCoreAsync(
-        DashboardQueryRequest request,
-        CancellationToken cancellationToken)
-    {
-        var scope = new UsageScopeQuery(
-            RoundUpToEpochMilliseconds(request.StartUtc),
-            RoundUpToEpochMilliseconds(request.EndUtc),
-            request.MainThreadConversationId);
-        var bucketsTask = _collector.QueryUsageBucketsAsync(scope, cancellationToken).AsTask();
-        var recentMainThreadsTask = _collector.QueryRecentMainThreadsAsync(20, cancellationToken).AsTask();
-        await Task.WhenAll(bucketsTask, recentMainThreadsTask).ConfigureAwait(false);
-        var buckets = await bucketsTask.ConfigureAwait(false);
-        var recentMainThreads = await recentMainThreadsTask.ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var status = Volatile.Read(ref _collectorStatus)!;
-        var result = await Task.Run(
-            () => UsageAccounting.QueryBuckets(
-                buckets,
-                ToScanDiagnostics(status.Diagnostics),
-                request.Models,
-                request.Subjects,
-                cancellationToken),
-            cancellationToken).ConfigureAwait(false);
-        return new DashboardSnapshot(status, result, recentMainThreads, GetEfficiencyResult());
     }
 
     // Stored timestamps are whole milliseconds. Rounding both boundaries up preserves [start, end).
